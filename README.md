@@ -8,6 +8,10 @@ aicore/     ← THE package (import from `aicore`)
 pyproject.toml · requirements.txt · README.md
 ```
 
+> **Status: BETA.** `aicore` is in beta — rules and APIs may still change. There is no
+> numbered release yet; the first stable release will be **v1.0.0**. Until then, pin an
+> exact commit (see §1) and re-read `aicore/SKILL.md` after every upgrade.
+
 `examples/`, `_archive/` and `AGENT.md` are **local-only** (git-ignored) — the repo ships the package.
 
 ## 1. Install (from GitHub)
@@ -15,19 +19,19 @@ pyproject.toml · requirements.txt · README.md
 ```bash
 pip install git+https://github.com/SKMCHRC/aicore.git            # latest main
 pip install -U git+https://github.com/SKMCHRC/aicore.git         # upgrade
-pip install "git+https://github.com/SKMCHRC/aicore.git@<tag-or-commit>"   # pin a version (recommended for prod)
+pip install "git+https://github.com/SKMCHRC/aicore.git@<commit>"   # pin a commit (recommended; no stable tag until v1.0.0)
 pip install fastapi uvicorn                                      # your web framework, if not already
 ```
 
 In your app's `requirements.txt`:
 ```
-aicore @ git+https://github.com/SKMCHRC/aicore.git@<tag-or-commit>
+aicore @ git+https://github.com/SKMCHRC/aicore.git@<commit>
 ```
 
-Requires Python ≥ 3.9 and `git` on the machine. The repo is private, so `pip` needs
-GitHub access: sign in once with `gh auth login` (or Git Credential Manager) and
-`pip` will reuse it. **Never put a token in a committed file or URL.** In CI use a
-deploy key or `GITHUB_TOKEN` via your secret store.
+Requires Python ≥ 3.9 and `git` on the machine. If `pip` is refused with an
+authentication error (private access), sign in once with `gh auth login` (or Git
+Credential Manager) and `pip` will reuse it. **Never put a token in a committed
+file or URL.** In CI use a deploy key or `GITHUB_TOKEN` via your secret store.
 
 Check it installed: `python -c "import aicore; print(aicore.__version__)"`
 
@@ -44,6 +48,12 @@ python -c "import aicore,shutil,pathlib; d=pathlib.Path('.claude/skills/aicore')
 
 Result: `<your-project>/.claude/skills/aicore/SKILL.md`. Commit it with your project.
 **Re-run it after every upgrade** so the skill matches the installed version.
+
+**Then ask your AI agent to audit the whole project** (e.g. *"audit this project
+against the aicore skill"*). It scans every file and reports each place that
+conflicts with the aicore standards (hardcoded models/keys, missing `/health`,
+missing or wrong `@ai_history`, direct DB connections / raw SQL, …) **before**
+changing anything — see §14 of the skill.
 
 ## 3. Configure
 
@@ -80,7 +90,8 @@ from pydantic import BaseModel
 from aicore import add_health_endpoint, ai_history
 
 app = FastAPI()                                # APP_ID is read from .env
-add_health_endpoint(app)                       # MANDATORY: GET /health
+# MANDATORY. This app has no base path, so it mounts health under /api/v1/<app_name>.
+add_health_endpoint(app, prefix="/api/v1/ask-test")   # GET /api/v1/ask-test/health
 
 class Req(BaseModel):
     question: str      # the 5 audit fields arrive as headers (below)
@@ -88,7 +99,9 @@ class Req(BaseModel):
 @app.post("/ask")
 @ai_history(task_type="ASK_TEST")
 async def ask(req: Req, request: Request):
-    # stub step — replace with get_model_config(purpose="<PURPOSE>") + a real LLM call
+    # stub step — replace with get_model_config(purpose="<PURPOSE>") + a real LLM call.
+    # The return shape is ENFORCED: exactly {"input": {request, steps}, "output": {cost, steps}}
+    # — no other keys (a stray key → HTTP 400). The client reads the result from output.steps.
     return {
         "input":  {"request": {"q_chars": len(req.question)},
                    "steps": [{"step": 1, "name": "echo", "type": "tool", "input": req.question}]},
@@ -96,7 +109,6 @@ async def ask(req: Req, request: Request):
                    "steps": [{"step": 1, "name": "echo", "type": "tool", "status": "ok",
                               "output": req.question.upper(),
                               "cost": {"amount": 0.0, "billable": False}, "latency_ms": 0}]},
-        "answer": req.question.upper(),
     }
 ```
 
@@ -106,12 +118,13 @@ Run it and hit it:
 uvicorn main:app --port 8000
 
 # 1) health → 200 {"status":"healthy",...}  (503 if the LLM host is unreachable)
-curl -i http://localhost:8000/health
+curl -i http://localhost:8000/api/v1/ask-test/health
 
 # 2) missing audit fields → 400 listing exactly what is missing
 curl -i -X POST http://localhost:8000/ask -H "content-type: application/json" -d '{"question":"hi"}'
 
-# 3) with the 5 audit fields → 200 {"answer":"HI", ...}  and a PROCESSING→COMPLETED history row
+# 3) with the 5 audit fields → 200 {"input":{...},"output":{"cost":{...},"steps":[{... "output":"HI" ...}]}}
+#    and a PROCESSING→COMPLETED history row
 curl -i -X POST http://localhost:8000/ask -H "content-type: application/json" \
   -H "x-mr-no: 1234567" -H "x-user: dr.smith" -H "x-org: 1" -H "x-zon: 1" -H "x-loc: 1" \
   -d '{"question":"hi"}'
@@ -129,10 +142,12 @@ from fastapi.testclient import TestClient      # pip install httpx
 from main import app
 
 c = TestClient(app)
-assert c.get("/health").status_code in (200, 503)
+assert c.get("/api/v1/ask-test/health").status_code in (200, 503)
 assert c.post("/ask", json={"question": "hi"}).status_code == 400
 h = {"x-mr-no": "1", "x-user": "u", "x-org": "1", "x-zon": "1", "x-loc": "1"}
-assert c.post("/ask", json={"question": "hi"}, headers=h).json()["answer"] == "HI"
+body = c.post("/ask", json={"question": "hi"}, headers=h).json()
+assert set(body) == {"input", "output"}                  # nothing else is allowed
+assert body["output"]["steps"][-1]["output"] == "HI"
 ```
 
 ## 5. Using it in an app
@@ -142,6 +157,7 @@ from aicore import (get_model_config, ai_history, add_health_endpoint,
                     query, execute, custom_query, custom_execute, DbApiError)
 
 add_health_endpoint(app)                         # MANDATORY; probes the URLs this APP_ID uses
+# no base path in your app? → add_health_endpoint(app, prefix="/api/v1/<app_name>")
 
 cfg = get_model_config(purpose="GENERATE_MDT")    # app id = APP_ID from .env
 # cfg["model_name"], cfg["provider"], cfg["api_key"], cfg["url"], cfg["temperature"] ...
@@ -153,6 +169,15 @@ rows = custom_query("select * from myapp.records where id = :m", {"m": "1"}).dic
 n    = custom_execute("update myapp.notes set note = :n where id = :i", {"n": "x", "i": 1})
 # errors → DbApiError (.status .code .message .request_id)
 ```
+
+Key rules (details in the skill):
+- Every route that makes an LLM call uses `@ai_history` and returns **exactly**
+  `{"input": {"request","steps"}, "output": {"cost","steps"}}` — enforced (HTTP 400 otherwise).
+- **Streaming responses are not supported by `@ai_history` yet** — use a normal
+  (non-streaming) response for audited LLM endpoints.
+- Model name/key/URL always from `get_model_config(...)`; never hardcoded.
+- No database connection and no raw SQL in apps — only `query` / `execute`
+  (and `custom_query` / `custom_execute` where the admin enabled them).
 
 **Full usage guide + mandatory app rules (health check, `@ai_history`, step-wise
 input/output, cost per call, API-only DB access, migration, review checklist):
