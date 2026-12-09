@@ -22,7 +22,10 @@ Which URLs?  Exactly the ones the app uses, read from the DB: the saved query
 and ``URL`` of every ACTIVE model of the app's ACTIVE tasks.  Rows without a
 URL are ignored.  If the app has no URL at all there is nothing to check and
 the endpoint simply answers ``healthy``.  Each distinct host is probed once
-(results cached 60 s so frequent polling doesn't hammer the API).
+(the URL lookup is cached ONCE per process — the DB API is hit a single time,
+on the first /health call; a failed lookup is not cached and is retried on
+the next call; restart the app to pick up registry changes).  The reachability
+probes themselves are NOT cached: every /health call probes live.
 
 The app id comes from ``APP_ID`` in ``.env`` (or ``app_id=`` explicitly);
 if it is missing an ``AppIdMissingError`` is raised — at startup, when you
@@ -56,6 +59,7 @@ No new dependencies — the probe uses the stdlib ``urllib``.
 """
 from __future__ import annotations
 
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -65,9 +69,9 @@ from .env import get_app_id
 DEFAULT_TIMEOUT = 5.0   # seconds — a health check must never hang a LB poll
 
 URLS_QUERY = "aicore_app_provider_urls"   # saved DB-API query, param: app_id
-_CACHE_TTL = 60.0                         # seconds; /health is polled often
 
-_db_cache: dict = {}   # app_id -> (monotonic_ts, [(provider, url)], error)
+_urls_cache: dict = {}   # app_id -> [(provider, url)]  — SUCCESSFUL lookups only
+_urls_lock = threading.Lock()
 
 
 def _origin(url: str) -> str:
@@ -81,31 +85,33 @@ def app_provider_urls(app_id, refresh: bool = False):
 
     Runs the saved DB-API query ``aicore_app_provider_urls`` (columns
     ``MODEL_PROVIDER``, ``URL``).  Rows with an empty URL are dropped and
-    each distinct host appears once.  Cached 60 s.  ``error`` is None on
-    success, else the reason the lookup failed (and the list is empty)."""
-    now = time.monotonic()
-    hit = _db_cache.get(app_id)
-    if hit and not refresh and now - hit[0] < _CACHE_TTL:
-        return hit[1], hit[2]
-    found: list = []
-    err = None
-    try:
-        from .dbapi import query
-        seen = set()
-        for r in query(URLS_QUERY, app_id=app_id).dicts():
-            r = {str(k).upper(): v for k, v in r.items()}
-            url = str(r.get("URL") or "").strip()
-            if not url:
-                continue
-            prov = str(r.get("MODEL_PROVIDER") or "").strip().lower() or "unknown"
-            key = (prov, _origin(url))
-            if key not in seen:
-                seen.add(key)
-                found.append(key)
-    except Exception as e:                       # DB/API down → report, don't crash
-        found, err = [], f"{type(e).__name__}: {e}"
-    _db_cache[app_id] = (now, found, err)
-    return found, err
+    each distinct host appears once.  Cached ONCE per process (until restart,
+    or ``refresh=True``): the DB API is hit a single time.  Only a successful
+    lookup is cached — an empty result counts as success (nothing to probe);
+    a failure is NOT cached and is retried on the next call.  ``error`` is
+    None on success, else the reason the lookup failed (and the list is
+    empty)."""
+    with _urls_lock:          # one lookup even if first requests arrive together
+        if not refresh and app_id in _urls_cache:
+            return _urls_cache[app_id], None
+        found: list = []
+        try:
+            from .dbapi import query
+            seen = set()
+            for r in query(URLS_QUERY, app_id=app_id).dicts():
+                r = {str(k).upper(): v for k, v in r.items()}
+                url = str(r.get("URL") or "").strip()
+                if not url:
+                    continue
+                prov = str(r.get("MODEL_PROVIDER") or "").strip().lower() or "unknown"
+                key = (prov, _origin(url))
+                if key not in seen:
+                    seen.add(key)
+                    found.append(key)
+        except Exception as e:                   # DB/API down → report, don't cache
+            return [], f"{type(e).__name__}: {e}"
+        _urls_cache[app_id] = found
+        return found, None
 
 
 def _urllib_probe(url: str, timeout: float, verify: bool) -> dict:
@@ -225,13 +231,24 @@ def _make_handler(payload_fn):
     return _handler
 
 
+def _full_path(prefix: str, path: str) -> str:
+    """``("/api/v1/app/", "/health")`` → ``"/api/v1/app/health"`` (slashes normalised)."""
+    prefix = (prefix or "").strip().strip("/")
+    path = "/" + (path or "/health").strip().lstrip("/")
+    return f"/{prefix}{path}" if prefix else path
+
+
 def add_health_endpoint(
     app,
     app_id=None,
     path: str = "/health",
     timeout: float = DEFAULT_TIMEOUT,
+    prefix: str = "",
 ):
     """Add the shared ``GET /health`` route to a FastAPI/Starlette app.
+
+    ``prefix`` mounts it under a base path:
+    ``add_health_endpoint(app, prefix="/api/v1/app")`` → ``GET /api/v1/app/health``.
 
     Call this ONCE after creating the app — every aicore app must expose it.
     ``app_id`` defaults to ``APP_ID`` from ``.env`` and is checked right here,
@@ -241,6 +258,7 @@ def add_health_endpoint(
     """
     app_id = get_app_id(app_id)
     handler = _make_handler(lambda: health_payload(app_id=app_id, timeout=timeout))
+    path = _full_path(prefix, path)
     if hasattr(app, "add_route"):                    # FastAPI + Starlette
         app.add_route(path, handler, methods=["GET"])
     elif hasattr(app, "get"):                        # FastAPI .get() form
@@ -252,8 +270,13 @@ def health_router(
     app_id=None,
     path: str = "/health",
     timeout: float = DEFAULT_TIMEOUT,
+    prefix: str = "",
 ):
-    """Same check, as a router: ``app.include_router(health_router())``."""
+    """Same check, as a router: ``app.include_router(health_router())``.
+
+    ``prefix="/api/v1/app"`` → ``GET /api/v1/app/health`` (you can also pass
+    ``prefix=`` to ``include_router`` yourself — don't do both)."""
+    path = _full_path(prefix, path)
     app_id = get_app_id(app_id)
     handler = _make_handler(lambda: health_payload(app_id=app_id, timeout=timeout))
     try:

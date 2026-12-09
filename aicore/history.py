@@ -15,8 +15,10 @@ Guarantees:
       zon_id, loc_id``) are ENFORCED, no opt-out; breach →
       ``AIHistoryContextError`` → HTTP 400 (FastAPI/starlette) with the
       exact missing fields listed.
-    * The handler return contract (``{"input": ..., "output": ...}``) is
-      VALIDATED; breach → ``AiHistoryFormatError`` → HTTP 400 (FastAPI/starlette).
+    * The handler return contract is VALIDATED STRICTLY — exactly
+      ``{"input": {"request", "steps"}, "output": {"cost", "steps"}}`` with
+      steps numbered 1..N matching 1:1 (see ``_shape_problems``); breach →
+      ``AiHistoryFormatError`` → HTTP 400 listing every problem.
     * ``TRACKING_ENABLED=false`` → decorator becomes a no-op passthrough.
 """
 from __future__ import annotations
@@ -220,20 +222,28 @@ def _form_dict(form: Any) -> Any:
 # errors (soft subclass of starlette.HTTPException → automatic HTTP 400)
 # --------------------------------------------------------------------------- #
 
-def _contract_message(got: Any) -> str:
+_SHAPE_HELP = (
+    "The decorated endpoint must return EXACTLY this shape (nothing else):\n"
+    '    {"input":  {"request": {...},\n'
+    '                "steps":   [{"step": 1, "input": ...}, ...]},\n'
+    '     "output": {"cost":    {...},\n'
+    '                "steps":   [{"step": 1, "output": ...}, ...]}}\n'
+    "Steps are numbered 1..N and must match between input.steps and output.steps.\n"
+    "Per-step extras (name, provider, usage, ...) are allowed; see SKILL.md section 6."
+)
+
+
+def _contract_message(got: Any, problems=None) -> str:
     preview = repr(got)
     if len(preview) > 300:
         preview = preview[:300] + " ..."
+    found = ""
+    if problems:
+        found = "Problems found:\n" + "".join(f"  - {p}\n" for p in problems)
     return (
         "@ai_history contract violated.\n"
-        "The decorated endpoint must return a dict with 'input' and\n"
-        "'output' keys (values can be anything JSON-serializable; lists\n"
-        "allowed for multiple LLM calls):\n"
-        '    {"input": ...what you logged as input...,\n'
-        '     "output": ...what you logged as output...}\n'
-        f"Got: {type(got).__name__}: {preview}\n"
-        "Wrap what you want history to keep in {{'input': ..., 'output': ...}}\n"
-        "before returning (extra keys are allowed)."
+        f"{found}{_SHAPE_HELP}\n"
+        f"Got: {type(got).__name__}: {preview}"
     )
 
 
@@ -256,8 +266,8 @@ try:
         """@ai_history contract violation: the handler did not return
         {'input': ..., 'output': ...}."""
 
-        def __init__(self, got: Any):
-            msg = _contract_message(got)
+        def __init__(self, got: Any, problems=None, message=None):
+            msg = message or _contract_message(got, problems)
             ValueError.__init__(self, msg)
             _HTTPException.__init__(self, status_code=400, detail=msg)
 
@@ -274,8 +284,8 @@ except ImportError:
     class AiHistoryFormatError(ValueError):
         """@ai_history contract violation."""
 
-        def __init__(self, got: Any):
-            ValueError.__init__(self, _contract_message(got))
+        def __init__(self, got: Any, problems=None, message=None):
+            ValueError.__init__(self, message or _contract_message(got, problems))
 
     class AIHistoryContextError(ValueError):
         """@ai_history required fields missing."""
@@ -284,17 +294,100 @@ except ImportError:
             ValueError.__init__(self, _context_message(missing))
 
 
+_STREAMING_MESSAGE = (
+    "@ai_history does NOT support streaming responses (yet).\n"
+    "This endpoint returns a stream, so @ai_history cannot be used on it for now "
+    "(streaming support will be added to aicore later).\n"
+    "Options: (1) return a normal, non-streaming response with the full result in "
+    "the strict {'input': {...}, 'output': {...}} shape (keeps the audit row), or "
+    "(2) remove @ai_history from this route; then its LLM calls are NOT audited, "
+    "which needs the platform owner's approval. See SKILL.md section 5.5."
+)
+
+
+def _is_streaming(result: Any) -> bool:
+    """True for a streaming/SSE response or a (async) generator/iterator."""
+    return (
+        hasattr(result, "body_iterator")                       # starlette StreamingResponse
+        or type(result).__name__ in ("StreamingResponse", "EventSourceResponse")
+        or _insp.isgenerator(result) or _insp.isasyncgen(result)
+    )
+
+
 def _split_contract(result: Any) -> dict:
     """Validate the @ai_history return contract; return {'input','output'}."""
+    if _is_streaming(result):
+        raise AiHistoryFormatError(result, message=_STREAMING_MESSAGE)
     d = result
     if not isinstance(d, dict):
         if hasattr(d, "model_dump"):                       # pydantic v2
             d = d.model_dump()
         elif _dc.is_dataclass(d) and not isinstance(d, type):
             d = _dc.asdict(d)
-    if not isinstance(d, dict) or "input" not in d or "output" not in d:
-        raise AiHistoryFormatError(result)
+    if not isinstance(d, dict):
+        raise AiHistoryFormatError(result, ["the return value is not a dict"])
+    problems = _shape_problems(d)
+    if problems:
+        raise AiHistoryFormatError(result, problems)
     return d
+
+
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _shape_problems(d: dict) -> list:
+    """Strict structure check → list of human-readable problems (empty = OK).
+
+    return {"input":  {"request": dict, "steps": [{"step": 1, "input": ...}]},
+            "output": {"cost": dict,    "steps": [{"step": 1, "output": ...}]}}
+
+    Exact keys at the top level, inside input and inside output.  Steps are a
+    non-empty list of dicts numbered 1..N, matching between input and output.
+    Extra keys INSIDE a step (name, provider, usage, ...) are allowed."""
+    probs: list = []
+    for k in sorted(set(d) - {"input", "output"}, key=str):
+        probs.append(f"unexpected top-level key {k!r} (only 'input' and 'output' are allowed)")
+    sides = (("input", "request", "input"), ("output", "cost", "output"))
+    steps_by_side: dict = {}
+    for side, first, step_key in sides:
+        if side not in d:
+            probs.append(f"missing top-level key {side!r}")
+            continue
+        blk = d[side]
+        if not isinstance(blk, dict):
+            probs.append(f"{side!r} must be a dict with {first!r} and 'steps', got {type(blk).__name__}")
+            continue
+        for k in sorted(set(blk) - {first, "steps"}, key=str):
+            probs.append(f"{side}: unexpected key {k!r} (only {first!r} and 'steps' are allowed)")
+        if first not in blk:
+            probs.append(f"{side}: missing {first!r}")
+        elif not isinstance(blk[first], dict):
+            probs.append(f"{side}.{first} must be a dict, got {type(blk[first]).__name__}")
+        steps = blk.get("steps")
+        if "steps" not in blk:
+            probs.append(f"{side}: missing 'steps'")
+            continue
+        if not isinstance(steps, list) or not steps:
+            probs.append(f"{side}.steps must be a non-empty list of dicts")
+            continue
+        steps_by_side[side] = steps
+        for i, s in enumerate(steps):
+            where = f"{side}.steps[{i}]"
+            if not isinstance(s, dict):
+                probs.append(f"{where} must be a dict, got {type(s).__name__}")
+                continue
+            if "step" not in s:
+                probs.append(f"{where}: missing 'step'")
+            elif not _is_int(s["step"]) or s["step"] != i + 1:
+                probs.append(f"{where}: 'step' must be {i + 1} (steps are numbered 1..N in order), got {s['step']!r}")
+            if step_key not in s:
+                probs.append(f"{where}: missing {step_key!r}")
+    if len(steps_by_side) == 2 and len(steps_by_side["input"]) != len(steps_by_side["output"]):
+        probs.append(
+            f"input.steps has {len(steps_by_side['input'])} step(s) but output.steps has "
+            f"{len(steps_by_side['output'])}; they must match 1:1")
+    return probs
 
 
 # --------------------------------------------------------------------------- #
@@ -465,7 +558,8 @@ def ai_history(
         @app.post("/process")
         @ai_history(task_type="BULKTRANSCRIPT")     # app id from .env APP_ID
         async def process(req: MyRequest, request: Request):
-            return {"input": <you decide>, "output": <you decide>}
+            return {"input": {"request": {...}, "steps": [...]},
+                    "output": {"cost": {...}, "steps": [...]}}
 
     MANDATORY (checked for you):
       * ``task_type`` — must be a non-empty string, else this decorator
@@ -477,11 +571,14 @@ def ai_history(
         the handler never runs. (No opt-out — these fields are mandatory
         by design.)
 
-    CONTRACT: the handler must return a dict with ``'input'`` and
-    ``'output'`` keys (values can be anything JSON-serializable; lists
-    allowed). The decorator stores them as ``INPUT_JSON`` / ``OUTPUT_JSON``
-    and returns the dict to the client. A return value that breaks the
-    contract raises ``AiHistoryFormatError``.
+    CONTRACT (strict): the handler must return EXACTLY
+    ``{"input": {"request": {...}, "steps": [{"step": 1, "input": ...}]},
+    "output": {"cost": {...}, "steps": [{"step": 1, "output": ...}]}}`` —
+    no other keys at the top level or inside input/output; steps numbered
+    1..N and matching between input and output (extra keys inside a step are
+    fine). The decorator stores them as ``INPUT_JSON`` / ``OUTPUT_JSON`` and
+    returns the dict to the client. A return value that breaks the contract
+    raises ``AiHistoryFormatError`` (HTTP 400 listing every problem).
 
     Optional explicit mappings (dotted paths into handler args) win over
     auto-detection: ``@ai_history(app_id=1, task_type="T", mr_no="req.mr")``.
@@ -497,6 +594,8 @@ def ai_history(
                org_id=org_id, zon_id=zon_id, loc_id=loc_id)
 
     def wrap(fn: Callable) -> Callable:
+        if _insp.isasyncgenfunction(fn) or _insp.isgeneratorfunction(fn):
+            raise ValueError(_STREAMING_MESSAGE)     # loud, at import time
         if not _tracking_enabled():
             return fn
         return _make_wrapper(fn, cfg)

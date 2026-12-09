@@ -7,10 +7,12 @@ description: >
   @ai_history audit tracking and the step-wise input/output + per-call cost
   structure for AI (LLM) endpoints; database access ONLY through the DB Access
   API (query/execute/custom_query/custom_execute — never a direct database
-  connection, no Oracle Instant Client); error handling, migration steps and
-  the PR review checklist. Use when adding/changing an LLM endpoint
-  (Gemini/Ollama) in a FastAPI app, replacing hardcoded model config/keys,
-  adding AI request history, running DB queries, or reviewing an aicore app.
+  connection, no Oracle Instant Client); error handling, migration steps, the
+  PR review checklist and a FULL-PROJECT AUDIT procedure (§14). Use when
+  adding/changing an LLM endpoint (Gemini/Ollama) in a FastAPI app, replacing
+  hardcoded model config/keys, adding AI request history, running DB queries,
+  or reviewing / adopting / checking a project against aicore standards — in
+  which case audit the whole project and report every conflict before fixing.
 ---
 
 # aicore — usage guide & app rules
@@ -26,11 +28,16 @@ description: >
 them); **SHOULD** is a strong default. Read this whole file before writing
 code that uses aicore.
 
-> **Status of enforcement.** The library *enforces* today: `task_type`
-> present, the 5 audit fields, and the `{"input", "output"}` return shape.
-> It does **not yet** enforce the step-wise structure (§6) or cost fields (§7)
-> — those are the app's responsibility until a helper ships. Treat them as
-> mandatory anyway; they make history usable for audit and billing.
+> **Status of enforcement.** The library *enforces* (HTTP 400 + `ERROR` row):
+> `task_type` present, the 5 audit fields, and the **strict return structure**
+> (§6): exactly `{"input": {"request", "steps"}, "output": {"cost", "steps"}}`,
+> nothing else at those levels, steps numbered `1..N` and matching 1:1 between
+> input and output. It does **not** (yet) check what is *inside* a step beyond
+> `step` + `input`/`output`, nor that `cost` numbers add up (§7) — those are
+> the app's responsibility; treat them as mandatory anyway.
+>
+> **Asked to use this skill on a project?** Run the full-project audit in
+> **§14** first and report — don't just fix the one thing mentioned.
 
 ---
 
@@ -70,10 +77,10 @@ Don't import internals (`_Record`, `_hist_*`, `aicore.db`).
 ## 2. Mandatory checklist (copy into every PR)
 
 - [ ] **Model config via `get_model_config(purpose)`** — no hardcoded model names, keys, URLs, temperatures. Called per request, never cached at import.
-- [ ] **`GET /health` wired** with `add_health_endpoint(app)` — it probes exactly the URLs `APP_ID` uses, from the DB (§4).
+- [ ] **`GET /health` wired** with `add_health_endpoint(app)` — it probes exactly the URLs `APP_ID` uses, from the DB (§4). App has no base path → `prefix="/api/v1/{app_name}"`.
 - [ ] **Every AI endpoint** is `@route` → `@ai_history(task_type)` → function (§5).
 - [ ] **Audit fields** `mrno, requested_by, org_id, zon_id, loc_id` reach every AI endpoint (§5.3).
-- [ ] **AI endpoints only (`@ai_history`):** return `{"input": {...steps}, "output": {...steps + cost}}` — step-wise, one entry per step (§6). Non-AI endpoints: no required shape.
+- [ ] **AI endpoints only (`@ai_history`):** return **exactly** `{"input": {"request","steps"}, "output": {"cost","steps"}}` — no other keys, one numbered entry per step (§6, enforced). Non-AI endpoints: no required shape.
 - [ ] **Cost recorded** for every Gemini (paid) call in an AI endpoint; Ollama recorded as `0` (§7).
 - [ ] **No direct database connection** — no `oracledb`, no Instant Client, no DB credentials; all data access through `query()/execute()` (§8).
 - [ ] **No Oracle Instant Client folder and no Oracle layers in the Dockerfile** (§8.3).
@@ -129,7 +136,16 @@ from aicore import add_health_endpoint
 
 app = FastAPI()
 add_health_endpoint(app)     # app id from APP_ID in .env — nothing else to configure
+# mounted under a base path (slashes are normalised):
+add_health_endpoint(app, prefix="/api/v1/app")   # → GET /api/v1/app/health
+# router style: app.include_router(health_router(prefix="/api/v1/app"))
 ```
+
+Default mount is `GET /health`. `prefix=` (also on `health_router`) puts it under your app's base path; `path=` changes the last segment.
+
+**Which prefix? (rule)**
+- If the app **already serves everything under a base path** (FastAPI `root_path`, `APIRouter(prefix=...)`, `include_router(..., prefix=...)`, or a reverse proxy that strips/adds one), mount `/health` under that **same** base path so it sits next to the app's other routes.
+- If the app has **no prefix at all**, you **MUST** pass one: `add_health_endpoint(app, prefix="/api/v1/{app_name}")` → `GET /api/v1/{app_name}/health`, where `{app_name}` is the app's registered name in AICORE (the `app_name` returned by `get_model_config`), e.g. `prefix="/api/v1/medical-transcription"`. A bare root `/health` is not acceptable for an unprefixed app, because several apps share one host/gateway and their health URLs would collide.
 
 Rules:
 
@@ -138,7 +154,7 @@ Rules:
 3. **MUST** use the library's endpoint. Don't hand-roll `/health`, don't wrap it in `@ai_history`, don't require the audit fields on it.
 4. **MUST** return **503** when any probed URL is unreachable, or when the lookup itself fails (verify by pointing the URL at a dead host). Overall `healthy` ⇔ app up **and** every probed URL reachable.
 5. What it proves: *this server can reach the LLM host* (any HTTP status = reachable). It does **not** validate keys, quotas, or model availability — don't treat green as "AI works". Use `get_model_config` + a real call in your own tests for that.
-6. The app id comes from `APP_ID` in `.env`; if it is missing, `add_health_endpoint` raises `AppIdMissingError` at startup. Results are cached 60 s. There is **no DB check** in `/health` — apps never connect to a database.
+6. The app id comes from `APP_ID` in `.env`; if it is missing, `add_health_endpoint` raises `AppIdMissingError` at startup. **Only the URL list (from the DB) is cached — once per process:** the DB API is hit a single time, on the first `/health` call; after that the URLs come from memory until the app restarts (so after changing a model URL in the registry, restart the app). A failed lookup is not cached and is retried on the next call. The reachability probes are **never** cached — every `/health` call probes live. There is **no DB check** in `/health` — the DB Access API app has its own health mechanism.
 
 Response shape (fixed — monitors parse it):
 
@@ -178,6 +194,14 @@ async def summarize(req: Req, request: Request):               # 3. handler
 - Pass `request: Request` in the signature so headers/query are visible.
 - **Audit fields (no opt-out):** `mrno, requested_by, org_id, zon_id, loc_id` must arrive via Form, JSON body, query, or headers `x-mr-no / x-user / x-org / x-zon / x-loc`. Missing → HTTP 400 listing them, handler never runs, an `ERROR` row is written.
 
+### 5.5 Streaming responses are NOT supported (yet)
+
+`@ai_history` **cannot be used on a streaming endpoint for now** — streaming support will be added to `aicore` later. This covers `StreamingResponse`, SSE / `EventSourceResponse`, and handlers that are (async) generators (`yield`). The library refuses them loudly:
+- handler is a generator function → `ValueError` at import time;
+- handler returns a stream → automatic **HTTP 400** with the message "`@ai_history` does NOT support streaming responses (yet)" + an `ERROR` row.
+
+**What to tell the user / what to do:** an LLM endpoint must stay audited, so the default fix is to **make it non-streaming** — collect the full model output, then return the normal strict `{"input", "output"}` shape (§6). Removing `@ai_history` from a streaming LLM route is a deviation (its calls are then NOT audited): only with the platform owner's explicit approval, and the audit report must list it as an accepted exception. Don't work around it (e.g. wrapping the stream in a fake dict, or `TRACKING_ENABLED=false`).
+
 ### 5.4 Don'ts
 - **Never** catch `AiHistoryFormatError` / `AIHistoryContextError` to "make it work". A contract breach is a bug in the endpoint.
 - **Never** `TRACKING_ENABLED=false` in production.
@@ -199,11 +223,17 @@ An `@ai_history` handler returns:
 
 ```python
 return {
-    "input":  {...},   # what went IN, step by step
-    "output": {...},   # what came OUT, step by step, plus cost
-    # optional extra client-facing keys (not stored)
+    "input":  {"request": {...}, "steps": [...]},   # what went IN, step by step
+    "output": {"cost": {...},    "steps": [...]},   # what came OUT, step by step, plus cost
 }
 ```
+
+**Enforced by the library (HTTP 400 listing every problem, row written `ERROR`):**
+- The return is a dict with **only** `input` and `output` — **no other top-level key** (no `summary`, `status`, `message`, …). The client reads its result from `output.steps[...]`.
+- `input` is a dict with **only** `request` (a dict) and `steps`; `output` is a dict with **only** `cost` (a dict) and `steps`.
+- `steps` is a **non-empty list of dicts**; each has an integer `step` numbered `1..N` in order, plus `input` (in `input.steps`) / `output` (in `output.steps`).
+- `input.steps` and `output.steps` have the **same length**, and step numbers line up.
+- Extra keys **inside a step** (`name`, `type`, `provider`, `model`, `usage`, `cost`, `latency_ms`, `error`, …) are allowed and recommended (§6.2/6.3); they are not checked.
 
 ### 6.1 Definitions
 - A **step** is one unit of work in the request: an LLM call, or a non-LLM stage (OCR, DB lookup, rule check, parsing).
@@ -300,7 +330,7 @@ infer the rest — an auditor must be able to replay each step from `input.steps
 
 ### 6.6 Failures
 - **A step fails but the request continues** (fallback, partial result): record the step with `status:"error"` + `error`, keep going, return normally. Failed paid calls that were still billed keep their `usage`/`cost`.
-- **The request fails entirely**: raise (e.g. `HTTPException`). The library then writes `ERROR` with only `{"error", "exception"}` — **the step trail and cost of calls already made are lost from history**. If cost accountability matters for failed requests, catch at the endpoint boundary, return a structured error response *with* the steps (`"output": {"cost": ..., "steps": [...], "failed": true}`), and set a 4xx/5xx on the HTTP response yourself. (Library limitation; a helper is planned.)
+- **The request fails entirely**: raise (e.g. `HTTPException`). The library then writes `ERROR` with only `{"error", "exception"}` — **the step trail and cost of calls already made are lost from history**. If cost accountability matters for failed requests, catch at the endpoint boundary, return the normal strict shape *with* the steps — mark the failure **inside** it (the failed step gets `status:"error"` + `error`; put any request-level flag inside the free-form `cost` dict, e.g. `"cost": {..., "failed": true}`) — and set a 4xx/5xx on the HTTP response yourself. Don't add a `failed` key next to `cost`/`steps`: extra keys in `output` are rejected (§6). (Library limitation; a helper is planned.)
 
 ---
 
@@ -359,8 +389,13 @@ through the DB Access API, using the `aicore` client. The API runs **saved,
 named queries** that an admin defines on its dashboard; your app sends the
 query *name* + parameters over HTTP.
 
+**Two hard rules:**
+1. **No database connection of any kind in the app or its config** — remove it completely (code, `.env`, compose/CI/deploy config, Dockerfile). The app's only database path is the aicore functions below.
+2. **No raw SQL anywhere in app code**, except SQL text passed to `custom_query` / `custom_execute` (§8.4, only if the admin enabled them on the key). Everything else uses saved queries **by name** via `query()` / `execute()`. Any other SQL string (in a driver call, ORM `text()`, f-string, `.sql` file executed by the app, `cursor.execute(...)`) is a violation.
+
 ### 8.1 Forbidden
-- `import oracledb` / `cx_Oracle` / SQLAlchemy / any DB driver in app code.
+- `import oracledb` / `cx_Oracle` / SQLAlchemy / `psycopg` / `pyodbc` / any DB driver or ORM in app code; any DSN / connection string / engine / session / pool object.
+- Raw SQL outside `custom_query` / `custom_execute` (see rule 2 above).
 - `aicore.db` (direct Oracle layer — internal to the library, not for apps).
 - `DB_HOST`, `DB_PORT`, `DB_SERVICE_NAME`, `DB_USER`, `DB_PASSWORD` in your `.env` or deployment config. If they're there, delete them.
 - `ORACLE_CLIENT_LIB_DIR` and any thick-mode setup.
@@ -412,7 +447,10 @@ Rules:
 - [ ] Remove `oracledb` / `cx_Oracle` / ORM + driver imports and pool/connection modules from the app; replace each SQL call with a saved-query call (`query` / `execute`).
 - [ ] Remove `tnsnames.ora` / wallet files if present.
 - [ ] Network: the app container/host only needs to reach the DB Access API host and the LLM hosts — close any direct route to the Oracle listener (port 1521).
-- [ ] Verify: `grep -ri "oracledb\|instantclient\|ORACLE_" .` over the app returns nothing (outside the installed `aicore` package).
+- [ ] **Replace every raw SQL call** with `query("<saved_name>", params)` / `execute("<saved_name>", params)`. If no saved query exists yet, list the SQL you need in your report and ask the admin to create named queries — don't keep the raw SQL "for now". `custom_query` / `custom_execute` only where §8.4 allows.
+- [ ] Remove DB connection settings **everywhere**, not just `.env`: `.env.example`, `docker-compose*`, CI/CD variables, Kubernetes/Helm configs, `config.py`/`settings.py` defaults, README setup steps.
+- [ ] Verify: `grep -ri "oracledb\|instantclient\|ORACLE_\|DB_HOST\|DB_PASSWORD\|DB_SERVICE_NAME\|cursor(\|\.execute(\|create_engine\|select .* from\|insert into\|update .* set" .` over the app returns nothing (outside the installed `aicore` package and the SQL strings passed to `custom_query`/`custom_execute`).
+- [ ] Import check: `query`/`execute` come from **`aicore`** (`from aicore import query, execute`), never from `aicore.db` — the `aicore.db` functions of the same name take raw SQL over a direct connection and are not for apps.
 
 > `aicore` itself currently lists `oracledb` as a dependency, so `pip` still installs it transitively. That's a package detail, not permission to use it: **app code never imports it**, and it never connects anywhere, so no Instant Client is needed.
 
@@ -560,8 +598,7 @@ async def summarize(req: Req, request: Request):
                             "incomplete": any(a is None for a in amounts),
                             "pricing_as_of": PRICING_AS_OF},
                    "steps": out_steps},
-        "summary": summary,                    # client-facing extra key
-    }
+    }                                          # nothing else — the client reads output.steps[-1]["output"]
 ```
 
 ---
@@ -584,7 +621,7 @@ Common mistakes:
 |---|---|---|
 | `ValueError: task_type is REQUIRED` at import | empty/missing `task_type` | add a meaningful `task_type` |
 | 400 `missing: mr_no, loc_id` | client doesn't send audit fields | add them to Form/body/headers |
-| 400 `@ai_history contract violated` | endpoint returns old shape | wrap the response under `{"input":…, "output":…}` (extra keys allowed) |
+| 400 `@ai_history contract violated` | return shape wrong (extra top-level key, string/list instead of `request`/`steps`/`cost`, step numbers off, input/output step counts differ) | read the `Problems found:` list in the message and fix to the §6 shape — **no extra keys** |
 | route function named `model_config` misbehaves | FastAPI reserved name | rename the function |
 | `/health` green but app broken | the model isn't registered (active) for this `APP_ID`, or has no URL, so nothing is probed | register the model/URL in the registry |
 | `AppIdMissingError` | `APP_ID` not in `.env` / environment | add `APP_ID=<id>` |
@@ -613,7 +650,7 @@ async def transcribe(note: UploadFile, requested_by: str = Form(...)):
 async def transcribe(note: UploadFile, mrno: str = Form(...), requested_by: str = Form(...),
                      org_id: int = Form(...), zon_id: int = Form(...), loc_id: int = Form(...)):
     ...                      # steps + cost as in §10
-    return {"input": {...}, "output": {...}, "summary": text}
+    return {"input": {...}, "output": {...}}      # only these two keys (§6)
 ```
 
 ---
@@ -629,3 +666,51 @@ async def transcribe(note: UploadFile, mrno: str = Form(...), requested_by: str 
 7. Payloads fit the 15,000-char cap (references/previews for large content); cost sorts before steps.
 8. **No direct DB access:** no `oracledb`/driver imports, no `DB_HOST…DB_PASSWORD`, no Instant Client dir, no Oracle steps in the Dockerfile; data via `query()/execute()` only.
 9. No secrets in payloads or logs; pricing table has `pricing_as_of` and every model in use.
+
+---
+
+## 14. Project audit — what the AI must do when this skill is used on a project
+
+Whenever a user asks you to use, apply, adopt or check this skill on their
+project (or to "migrate to aicore", "review this app", "make it follow our
+standards"), **audit the ENTIRE project first and report — do not just fix the
+one thing mentioned.** Partial checks miss the conflicts that matter.
+
+### 14.1 Procedure
+1. **Scope:** read the whole project — all source files, routers/blueprints,
+   `Dockerfile`/compose, `requirements*.txt`/`pyproject.toml`, `.env*`
+   examples, CI/config files. Skip only `.venv`, `node_modules`, `.git`, caches.
+   Stay inside the project directory. Read every endpoint's code, including
+   early returns and error paths — don't judge from route names.
+2. **Don't change anything yet.** Produce the report (§14.3) first; apply fixes
+   only after the user agrees (they may want to fix some items themselves).
+3. **Read-only on databases:** never run write SQL while auditing.
+4. **Be honest about coverage:** list what you could not verify (runtime
+   behaviour, remote config, registry contents) instead of marking it PASS.
+
+### 14.2 What to check (each maps to a section of this guide)
+| # | Area | Look for → standard |
+|---|---|---|
+| A | **Setup (§1)** | aicore installed; `.env` has `APP_ID`, `DB_API_URL`, `DB_ACCESS_KEY`; legacy imports (`lib.ai`, `ai_core`) → `from aicore import …`; imports of internals (`_Record`, `_hist_*`, `aicore.db`) |
+| B | **Model config (§3)** | hardcoded model names (`gemini-…`, `llama…`), API keys (`AIza…`, `API_KEY=`), provider URLs (`generativelanguage…`, `:11434`), temperature/params constants, `.env` model keys → `get_model_config(purpose)` **per request** (not cached at import) |
+| C | **Health (§4)** | **`add_health_endpoint(app)` present exactly once, in EVERY app, even one with no AI endpoint** (missing = FAIL); hand-rolled `/health`/`/healthz`/`/ping`; `@ai_history` on it; removed old args (`providers=`); **prefix rule (§4):** app already has a base path → health under the same one; app has none → must use `prefix="/api/v1/{app_name}"` (bare `/health` on an unprefixed app = FAIL) |
+| D | **Every AI endpoint (§5)** | **every route that makes an LLM call MUST have `@ai_history`** — trace each route's call chain (helpers, services, background hand-offs), not just the route body: any path reaching `get_model_config`, a Gemini/Ollama/OpenAI SDK or `httpx` call to an LLM URL means the route is an AI endpoint; a route without the decorator is a FAIL. **Streaming routes (`StreamingResponse`, SSE, generators) cannot use `@ai_history` yet (§5.5):** report each one as a FAIL with the fix "make it non-streaming and return the strict shape" (or an owner-approved exception) — never mark it PASS. Correct form: `@route` → `@ai_history(task_type)` → handler, non-empty `task_type`; the 5 audit fields reach it; `@ai_history` NOT on non-AI endpoints, helpers or `/health`; handler not named `model_config` |
+| E | **Return shape (§6, enforced)** | check **every `return`** in each `@ai_history` handler (incl. early/error returns): only `input`+`output`; `input`={`request`,`steps`}; `output`={`cost`,`steps`}; steps are dicts numbered 1..N with `input`/`output`; counts match; **no extra top-level keys** (`summary`, `status`, …); retries/fallbacks as separate steps; payloads within 15,000 chars; failures handled per §6.6 |
+| F | **Cost (§7)** | every Gemini step has `usage` + numeric `cost.amount`; Ollama `0.0`; `cost.total` = sum; `pricing_as_of`; pricing table covers every model |
+| G | **Database (§8)** | **any direct DB connection = FAIL; remove completely:** driver/ORM imports (`oracledb`, `cx_Oracle`, SQLAlchemy, `psycopg`, `pyodbc`), DSN/engine/pool/session code, `DB_HOST…DB_PASSWORD`/`DB_SERVICE_NAME`/`ORACLE_*` in `.env`, `.env.example`, compose, CI, Helm, settings defaults and README, Instant Client folder, Oracle layers in the Dockerfile, `tnsnames.ora`/wallets, `SELECT 1 FROM DUAL` pings. **Any raw SQL string outside `custom_query`/`custom_execute` = FAIL** (`cursor.execute`, `text(...)`, f-string SQL, executed `.sql` files) → replace with `query("<saved_name>", params)` / `execute(...)` imported from `aicore` (not `aicore.db`); list the SQL needing a new saved query for the admin. Also: `select *`, unbounded scans, `DELETE`/`MERGE`/DDL via `custom_execute`; repeated ad-hoc custom SQL that should be a saved query; missing `DbApiError` handling. After the audit, the project's only DB settings must be `DB_API_URL` + `DB_ACCESS_KEY` (+ `APP_ID`) |
+| H | **Security (§9)** | secrets/keys/tokens in `input`/`output`/logs; bare `token` key (use `*_tokens`); raw PHI where an id would do |
+| I | **Production flags** | `TRACKING_ENABLED=false` in any non-dev config |
+
+### 14.3 Report format
+1. **Summary table:** one row per area A–I → `PASS` / `FAIL (n)` / `NOT VERIFIED`.
+2. **Findings**, grouped by area, each with: `file:line` · what the code does now ·
+   what the standard requires (cite the § number) · the **exact change** to make
+   (small before/after snippet for return shapes and model config).
+3. **Needs a decision:** items where the right fix depends on the user (e.g. a
+   field the client currently reads from an extra top-level key — it must move
+   into `output.steps[...]`, and the client must be updated).
+4. **Not verified** list, then an offer: "fix all / fix by area / just the report".
+
+When fixing afterwards, re-run the check on what you changed (import the app,
+hit the endpoint, confirm a 400 on a bad request and a `PROCESSING → COMPLETED`
+row on a good one) and say plainly what was and wasn't tested.
