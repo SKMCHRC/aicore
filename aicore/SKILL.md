@@ -4,8 +4,8 @@ description: >
   Mandatory usage guide for the `aicore` package — read it BEFORE writing or
   changing any code that uses aicore. Covers: resolving LLM model config + live
   API key (get_model_config); the mandatory shared GET /health endpoint;
-  @ai_history audit tracking and the step-wise input/output + per-call cost
-  structure for AI (LLM) endpoints; database access ONLY through the DB Access
+  @ai_history audit tracking (every AI endpoint returns
+  HistoryResult(response, steps) with each LLM call's input, output and cost); database access ONLY through the DB Access
   API (query/execute/custom_query/custom_execute — never a direct database
   connection, no Oracle Instant Client); error handling, migration steps, the
   PR review checklist and a FULL-PROJECT AUDIT procedure (§14). Use when
@@ -20,7 +20,7 @@ description: >
 `aicore` is the shared Python library for AICORE apps. It gives every app:
 
 1. **`get_model_config(purpose)`** — the ONE configured LLM (model, provider, URL, params) **plus the live paid API key**.
-2. **`@ai_history`** — one audit row per AI endpoint call (`PROCESSING → COMPLETED | ERROR`) in the audit-history table.
+2. **`@ai_history` + `HistoryResult`** — one audit row per AI endpoint call (`COMPLETED | ERROR`, written with one INSERT when the call ends) in the audit-history table: the request that hit the route, the response, and every LLM call's input, output and cost.
 3. **`add_health_endpoint`** — the **mandatory** shared `GET /health`.
 4. **DB Access API client** — `query / execute / custom_query / custom_execute`. **The only way an app touches a database.**
 
@@ -29,12 +29,13 @@ them); **SHOULD** is a strong default. Read this whole file before writing
 code that uses aicore.
 
 > **Status of enforcement.** The library *enforces* (HTTP 400 + `ERROR` row):
-> `task_type` present, the 5 audit fields, and the **strict return structure**
-> (§6): exactly `{"input": {"request", "steps"}, "output": {"cost", "steps"}}`,
-> nothing else at those levels, steps numbered `1..N` and matching 1:1 between
-> input and output. It does **not** (yet) check what is *inside* a step beyond
-> `step` + `input`/`output`, nor that `cost` numbers add up (§7) — those are
-> the app's responsibility; treat them as mandatory anyway.
+> `task_type` present, and that **every return of an `@ai_history` handler is
+> a `HistoryResult`** whose `steps` are dicts with exactly `input` and
+> `output` (§6). It does **not** check what is *inside* a step's input/output
+> (prompt, model, `usage`, `cost`, …) — that content is the app's
+> responsibility and is still **mandatory by this standard** (§6.2, §7).
+> The 5 audit fields are looked up in the request and stored when found,
+> NULL when not; they never cause a rejection (§5.3).
 >
 > **Asked to use this skill on a project?** Run the full-project audit in
 > **§14** first and report — don't just fix the one thing mentioned.
@@ -76,7 +77,7 @@ python -m aicore GENERATE_MDT       # resolves model config + live key; non-zero
 
 Import style — one line covers everything:
 ```python
-from aicore import (get_model_config, ai_history, add_health_endpoint,
+from aicore import (get_model_config, ai_history, HistoryResult, add_health_endpoint,
                     query, execute, custom_query, custom_execute, DbApiError)
 ```
 Don't import internals (`_Record`, `_hist_*`, `aicore.db`).
@@ -88,14 +89,15 @@ Don't import internals (`_Record`, `_hist_*`, `aicore.db`).
 - [ ] **Model config via `get_model_config(purpose)`** — no hardcoded model names, keys, URLs, temperatures. Called per request, never cached at import.
 - [ ] **`GET /health` wired** with `add_health_endpoint(app)` — it probes exactly the URLs `APP_ID` uses, from the DB (§4). App has no base path → `prefix="/api/v1/{app_name}"`.
 - [ ] **Every AI endpoint** is `@route` → `@ai_history(task_type)` → function (§5).
-- [ ] **Audit fields** `mrno, requested_by, org_id, zon_id, loc_id` reach every AI endpoint (§5.3).
-- [ ] **AI endpoints only (`@ai_history`):** return **exactly** `{"input": {"request","steps"}, "output": {"cost","steps"}}` — no other keys, one numbered entry per step (§6, enforced). Non-AI endpoints: no required shape.
-- [ ] **Cost recorded** for every Gemini (paid) call in an AI endpoint; Ollama recorded as `0` (§7).
+- [ ] **Audit fields** `mrno, requested_by, org_id, zon_id, loc_id`: the client sends them where it has them (form, JSON body, query or `x-…` headers); missing ones are stored as NULL (§5.3).
+- [ ] **AI endpoints only (`@ai_history`):** **every** return path is `HistoryResult(response=<client response>, steps=[{"input": …, "output": …}, …])` — one step per LLM call / stage (§6, enforced). `response` keeps the app's existing shape. Non-AI endpoints: no required shape.
+- [ ] **Each step carries the standard content** (§6.2): input = what was sent (provider, model, params, prompt); output = what came back + `usage` + `cost`.
+- [ ] **Cost recorded in the step output** for every Gemini (paid) call; Ollama recorded as `0` (§7).
 - [ ] **No direct database connection** — no `oracledb`, no Instant Client, no DB credentials; all data access through `query()/execute()` (§8).
 - [ ] **No Oracle Instant Client folder and no Oracle layers in the Dockerfile** (§8.3).
 - [ ] **No secrets** in input/output/logs (§9).
 - [ ] `TRACKING_ENABLED` is **not** `false` in production.
-- [ ] Tested: missing-field request → 400; good request → `PROCESSING → COMPLETED` row; LLM host down → `/health` 503.
+- [ ] Tested: good request → one `COMPLETED` row with the request, response and steps; wrong return → 400 + `ERROR` row; LLM host down → `/health` 503.
 
 ---
 
@@ -160,7 +162,7 @@ Rules:
 
 1. **MUST** exist on every app, even if the app has no AI endpoint yet 
 2. **What is probed is automatic:** exactly the URLs of the ACTIVE models of the app's ACTIVE tasks (saved query `aicore_app_provider_urls`, param `app_id`). Add a model to your app in the registry and `/health` covers it — no code change. Models without a URL are ignored; if the app has no URL at all, `/health` just answers `healthy`.
-3. **MUST** use the library's endpoint. Don't hand-roll `/health`, don't wrap it in `@ai_history`, don't require the audit fields on it.
+3. **MUST** use the library's endpoint. Don't hand-roll `/health`, don't wrap it in `@ai_history`.
 4. **MUST** return **503** when any probed URL is unreachable, or when the lookup itself fails (verify by pointing the URL at a dead host). Overall `healthy` ⇔ app up **and** every probed URL reachable.
 5. What it proves: *this server can reach the LLM host* (any HTTP status = reachable). It does **not** validate keys, quotas, or model availability — don't treat green as "AI works". Use `get_model_config` + a real call in your own tests for that.
 6. The app id comes from `APP_ID` in `.env`; if it is missing, `add_health_endpoint` raises `AppIdMissingError` at startup. **Only the URL list (from the DB) is cached — once per process:** the DB API is hit a single time, on the first `/health` call; after that the URLs come from memory until the app restarts (so after changing a model URL in the registry, restart the app). A failed lookup is not cached and is retried on the next call. The reachability probes are **never** cached — every `/health` call probes live. There is **no DB check** in `/health` — the DB Access API app has its own health mechanism.
@@ -180,177 +182,221 @@ Response shape (fixed — monitors parse it):
 ## 5. `@ai_history` — where and how
 
 ### 5.1 What it is for
-One audit row in the audit-history table **per endpoint call**
-(not per LLM call): `PROCESSING → COMPLETED | ERROR`, with `INPUT_JSON` and
-`OUTPUT_JSON`.
+One audit row in the audit-history table **per endpoint call** (not per LLM
+call), written with **one INSERT when the call has finished**:
+
+| status | when | `INPUT_JSON` | `OUTPUT_JSON` |
+|---|---|---|---|
+| `COMPLETED` | handler returned a valid `HistoryResult` | `{"request": …, "steps": [step inputs]}` | `{"response": …, "steps": [step outputs]}` |
+| `ERROR` | handler raised, or broke the return contract | `{"request": …}` | `{"error": "…", "exception": "…"}` |
+
+There is no row while a call is running; if the process dies mid-call, no row
+is written.
 
 ### 5.2 Where to use it
 | Use on | Don't use on |
 |---|---|
 | Every HTTP endpoint that calls an LLM (Gemini / Ollama / any provider) or produces an AI result | `/health` |
-| Sync or async handlers | Helpers, utilities, background functions with no request (they fail the audit-field check — by design) |
+| Sync or async handlers | Helpers, utilities, background functions — decorate the route that calls them |
 | Endpoints that chain several LLM calls (still **one** decorator, steps inside) | Each inner LLM call (never decorate per step) |
 
 ### 5.3 Placement and arguments
 ```python
 @app.post("/summarize")                                        # 1. route (outermost)
 @ai_history(task_type="SUMMARIZE_NOTE")                       # 2. aicore
-async def summarize(req: Req, request: Request):               # 3. handler
+async def summarize(req: Req):                                 # 3. handler
     ...
+    return HistoryResult(response=..., steps=[...])            # §6
 ```
 - `app_id` — optional: defaults to `APP_ID` in `.env` (missing → `AppIdMissingError` at import). Pass it explicitly only to override.
 - `task_type` — **non-empty, stable, UPPER_SNAKE, unique per endpoint purpose**. Empty → `ValueError` at import. Never build it dynamically from user input.
-- Pass `request: Request` in the signature so headers/query are visible.
-- **Audit fields (no opt-out):** `mrno, requested_by, org_id, zon_id, loc_id` must arrive via Form, JSON body, query, or headers `x-mr-no / x-user / x-org / x-zon / x-loc`. Missing → HTTP 400 listing them, handler never runs, an `ERROR` row is written.
+- **The request is captured for you** (§6): no `request: Request` parameter is needed (declaring one is fine).
+- **Audit columns** `MRNO, REQUESTED_BY, ORG_ID, ZON_ID, LOC_ID` are looked up in the request, in this order: an explicit mapping on the decorator → the handler's arguments (e.g. `Form(...)` fields, a body model) → the JSON body / form fields → query params → headers `x-mr-no / x-user / x-org / x-zon / x-loc`. Synonyms are accepted (`mrno`, `mr_number`, `username`, `location_id`, …). **Found → stored; not found or blank → NULL.** The call is never rejected for them.
+- A field nested deeper in the body is not found automatically — map it: `@ai_history(task_type="T", mr_no="req.patient.mrno")` (dotted path into the handler's arguments).
+
+### 5.4 Don'ts
+- **Never** catch `AiHistoryFormatError` to "make it work". A contract breach is a bug in the endpoint.
+- **Never** `TRACKING_ENABLED=false` in production.
+- Don't touch library internals (`_Record`, `_hist_*`).
+- Tracking-DB failures are swallowed by the library; they will not break your endpoint — but also won't tell you. Watch logger `aicore.history` (`ai_history: insert failed …`).
 
 ### 5.5 Streaming responses are NOT supported (yet)
 
 `@ai_history` **cannot be used on a streaming endpoint for now** — streaming support will be added to `aicore` later. This covers `StreamingResponse`, SSE / `EventSourceResponse`, and handlers that are (async) generators (`yield`). The library refuses them loudly:
 - handler is a generator function → `ValueError` at import time;
-- handler returns a stream → automatic **HTTP 400** with the message "`@ai_history` does NOT support streaming responses (yet)" + an `ERROR` row.
+- handler returns a stream (directly or as `HistoryResult.response`) → automatic **HTTP 400** with the message "`@ai_history` does NOT support streaming responses (yet)" + an `ERROR` row.
 
-**What to tell the user / what to do:** an LLM endpoint must stay audited, so the default fix is to **make it non-streaming** — collect the full model output, then return the normal strict `{"input", "output"}` shape (§6). Removing `@ai_history` from a streaming LLM route is a deviation (its calls are then NOT audited): only with the platform owner's explicit approval, and the audit report must list it as an accepted exception. Don't work around it (e.g. wrapping the stream in a fake dict, or `TRACKING_ENABLED=false`).
+**What to tell the user / what to do:** an LLM endpoint must stay audited, so the default fix is to **make it non-streaming** — collect the full model output, then return `HistoryResult` (§6). Removing `@ai_history` from a streaming LLM route is a deviation (its calls are then NOT audited): only with the platform owner's explicit approval, and the audit report must list it as an accepted exception. Don't work around it (e.g. wrapping the stream in a fake response, or `TRACKING_ENABLED=false`).
 
-### 5.4 Don'ts
-- **Never** catch `AiHistoryFormatError` / `AIHistoryContextError` to "make it work". A contract breach is a bug in the endpoint.
-- **Never** `TRACKING_ENABLED=false` in production.
-- Don't touch library internals (`_Record`, `_hist_*`).
-- Tracking-DB failures are swallowed by the library; they will not break your endpoint — but also won't tell you. Watch logger `aicore.history`.
+### 5.6 Database side (admin, once per server)
+History is written through the DB Access API saved query **`ai_history_insert`**;
+every app's `DB_ACCESS_KEY` must be allowed to call it. The library sends these
+13 binds: `app_id, priority, task_id, task_type, mr_no, input_json, output_json,
+requested_by, elapsed_seconds, org_id, zon_id, loc_id, status`.
+
+```sql
+INSERT INTO AICORE.AI_REQUEST_PROCESSING_HIST (
+    APP_ID, PRIORITY, TASK_ID, TASK_TYPE, MRNO,
+    INPUT_JSON, OUTPUT_JSON, REQUESTED_BY,
+    REQUESTED_DATE, AI_REQUESTED_DATE, AI_RESPONSE_DATE,
+    ORG_ID, ZON_ID, LOC_ID, STATUS
+) VALUES (
+    :app_id, :priority, :task_id, :task_type, :mr_no,
+    :input_json, :output_json, :requested_by,
+    SYSDATE - :elapsed_seconds/86400, SYSDATE - :elapsed_seconds/86400, SYSDATE,
+    :org_id, :zon_id, :loc_id, :status
+)
+```
+Both dates come from the DB clock: the request time is the response time minus
+the call's duration. A key without this permission → every call logs
+`ai_history: insert failed … 403 forbidden … not allowed to call 'ai_history_insert'`
+and no row is written.
 
 ---
 
-## 6. Return structure — step-wise input and output
+## 6. Return structure — `HistoryResult` (the standard)
 
 > **Scope: AI endpoints only.** This structure (and the cost rules in §7)
 > applies **only to endpoints decorated with `@ai_history`** — i.e. endpoints
 > that make LLM calls. For every other endpoint (CRUD, lookups, uploads,
-> `/health`, internal utilities) there is **no required input/output shape**;
-> return whatever the client needs. Don't add `steps`/`cost` to them and
-> don't decorate them with `@ai_history` just to get a history row.
+> `/health`, internal utilities) there is **no required shape**; return
+> whatever the client needs, and don't decorate them with `@ai_history` just
+> to get a history row.
 
-An `@ai_history` handler returns:
+**Every** return of an `@ai_history` handler — including early returns and
+handled-error returns — is a `HistoryResult`:
 
 ```python
-return {
-    "input":  {"request": {...}, "steps": [...]},   # what went IN, step by step
-    "output": {"cost": {...},    "steps": [...]},   # what came OUT, step by step, plus cost
-}
+from aicore import HistoryResult
+
+return HistoryResult(
+    response={"summary": summary, "status": "ok"},   # what the client receives — the app's own shape, unchanged
+    steps=[
+        {"input": {...}, "output": {...}},           # step 1: one LLM call (or other stage)
+        {"input": {...}, "output": {...}},           # step 2 ...
+    ],
+)
 ```
 
+- **`response`** — exactly what the client gets back, in whatever shape the app
+  already uses (dict, list, pydantic model, or a `JSONResponse` with its own
+  status code). Existing frontends keep working; nothing is added to it.
+- **`steps`** — one `{"input": …, "output": …}` per LLM call or other stage, in
+  the order they ran. What goes *inside* `input`/`output` is any JSON the app
+  builds — but it must follow the standard content in §6.2.
+
+**What the library stores (one row, two CLOBs):**
+```jsonc
+INPUT_JSON  = {"request":  { /* what hit the route — captured automatically, see below */ },
+               "steps":    [ /* steps[0].input, steps[1].input, ... */ ]}
+OUTPUT_JSON = {"response": { /* HistoryResult.response */ },
+               "steps":    [ /* steps[0].output, steps[1].output, ... */ ]}
+```
+Step *i*'s input is `INPUT_JSON.steps[i]` and its output is `OUTPUT_JSON.steps[i]`.
+
+**The request is captured automatically** — don't copy it into a step:
+`{"method", "path", "query", "body"}`. A JSON body is stored as sent; a form
+(urlencoded or multipart) is converted to JSON; an uploaded file becomes
+`{"type": "file", "filename", "size", "content": "<binary omitted>"}` — file
+bytes are never stored. Headers are not stored.
+
 **Enforced by the library (HTTP 400 listing every problem, row written `ERROR`):**
-- The return is a dict with **only** `input` and `output` — **no other top-level key** (no `summary`, `status`, `message`, …). The client reads its result from `output.steps[...]`.
-- `input` is a dict with **only** `request` (a dict) and `steps`; `output` is a dict with **only** `cost` (a dict) and `steps`.
-- `steps` is a **non-empty list of dicts**; each has an integer `step` numbered `1..N` in order, plus `input` (in `input.steps`) / `output` (in `output.steps`).
-- `input.steps` and `output.steps` have the **same length**, and step numbers line up.
-- Extra keys **inside a step** (`name`, `type`, `provider`, `model`, `usage`, `cost`, `latency_ms`, `error`, …) are allowed and recommended (§6.2/6.3); they are not checked.
+- the return value is a `HistoryResult` — a plain dict (including the old
+  `{"input", "output"}` shape), list or string is rejected;
+- `steps` is a list; each step is a dict with **exactly** `input` and `output`
+  (a missing one, or any extra key next to them, is rejected — put extra data
+  *inside* `input`/`output`);
+- `response` is not a stream (§5.5).
 
 ### 6.1 Definitions
 - A **step** is one unit of work in the request: an LLM call, or a non-LLM stage (OCR, DB lookup, rule check, parsing).
-- Steps are numbered `1..N` in execution order. **`input.steps[i].step` and `output.steps[i].step` must match** — that is how history is read back.
-- A single-call endpoint still has exactly **one** step. Never skip the structure because "it's only one call".
+- Steps are listed in execution order; the list position is the step number.
+- A single-call endpoint still has exactly **one** step. Never skip it because "it's only one call".
 - Retries and fallbacks (e.g. Gemini fails → Ollama) are **separate steps** (so a retried paid call is visible and costed).
-- Parallel calls: give each its own `step` number (assign in submission order).
+- Parallel calls: one step each, in submission order.
 
-### 6.2 `input`
+### 6.2 Standard step content (MUST — not checked by the library)
 
-```jsonc
-"input": {
-  "request": { /* short summary of what the client sent — ids, filenames, flags; NOT the full payload */ },
-  "steps": [
-    {
-      "step": 1,
-      "name": "extract_entities",            // stable snake_case
-      "type": "llm",                          // "llm" | "tool"
-      "provider": "GEMINI",                   // from cfg["provider"]; null for tool
-      "model": "gemini-2.5-flash",            // from cfg["model_name"]; null for tool
-      "purpose": "EXTRACT_ENTITIES",          // purpose passed to get_model_config
-      "params": {"temperature": 0.2},         // inference params actually used
-      "input": "<prompt / payload sent to this step>"
-    },
-    { "step": 2, "name": "summarize", "type": "llm", "provider": "OLLAMA",
-      "model": "llama3.1", "purpose": "SUMMARIZE", "params": {"temperature": 0.1},
-      "input": "<prompt for step 2, may embed step-1 output>" }
-  ]
-}
-```
-
-### 6.3 `output`
+Reviewers and the audit (§14) check this; history is unreadable without it.
 
 ```jsonc
-"output": {
-  "cost": {                                   // ← keep this key FIRST-ish; see 6.5
-    "currency": "USD",
-    "total": 0.000412,                        // sum of steps[].cost.amount
-    "by_provider": {"GEMINI": 0.000412, "OLLAMA": 0.0},
-    "total_tokens": 1830,
-    "pricing_as_of": "2026-11-25"
+{
+  "input": {
+    "name": "extract_entities",            // stable snake_case
+    "type": "llm",                          // "llm" | "tool"
+    "provider": "GEMINI",                   // from cfg["provider"]; omit for tool
+    "model": "gemini-2.5-flash",            // from cfg["model_name"]; omit for tool
+    "purpose": "EXTRACT_ENTITIES",          // purpose passed to get_model_config
+    "params": {"temperature": 0.2},         // inference params actually used
+    "prompt": "<exactly what was sent to the model>"
   },
-  "steps": [
-    {
-      "step": 1,
-      "name": "extract_entities",
-      "type": "llm",
-      "status": "ok",                         // "ok" | "error" | "skipped"
-      "provider": "GEMINI",
-      "model": "gemini-2.5-flash",
-      "output": "<what this step produced>",
-      "usage": {"input_tokens": 1200, "output_tokens": 180, "thinking_tokens": 40, "total_tokens": 1420},
-      "cost": {"currency": "USD", "amount": 0.000412, "billable": true},
-      "latency_ms": 840,
-      "error": null
-    },
-    {
-      "step": 2, "name": "summarize", "type": "llm", "status": "ok",
-      "provider": "OLLAMA", "model": "llama3.1", "output": "<...>",
-      "usage": {"input_tokens": 300, "output_tokens": 110, "thinking_tokens": 0, "total_tokens": 410},
-      "cost": {"currency": "USD", "amount": 0.0, "billable": false},
-      "latency_ms": 2100, "error": null
-    }
-  ]
+  "output": {
+    "status": "ok",                         // "ok" | "error" | "skipped"
+    "text": "<what the step produced>",     // or "result": {...} for structured output
+    "usage": {"input_tokens": 1200, "output_tokens": 180, "thinking_tokens": 40, "total_tokens": 1420},
+    "cost": {"currency": "USD", "amount": 0.000412, "billable": true},
+    "latency_ms": 840,
+    "error": null                           // {"type", "message"} on error; never stack traces or keys
+  }
 }
 ```
 
-Per-step output fields:
-
-| field | rule |
+| key | rule |
 |---|---|
-| `step`, `name`, `type`, `status` | always |
-| `provider`, `model` | always for `llm`; `null` for `tool` |
-| `output` | the step's result (or `null` on error) |
-| `usage` | always for `llm` (tokens as reported by the provider); omit or zeros for `tool` |
-| `cost` | always for `llm` (§7); `{"amount": 0.0, "billable": false}` for `tool` |
-| `latency_ms` | always |
-| `error` | `null` on ok; `{"type","message"}` on error. Never include stack traces or keys |
+| `input.name`, `input.type`, `output.status` | always |
+| `input.provider`, `input.model`, `input.params` | always for `llm` |
+| `input.prompt` (or the payload sent) | always — enough to replay the step |
+| `output.text` / `output.result` | the step's result (`null` on error) |
+| `output.usage` | always for `llm` (tokens as reported by the provider) |
+| `output.cost` | **always** (§7): real amount for paid calls; `{"amount": 0.0, "billable": false}` for free/local calls and `tool` steps |
+| `output.latency_ms` | always |
+| `output.error` | `null` on ok; `{"type","message"}` on error |
 
-### 6.4 Chained steps
+There is no request-level cost block: the request's cost is the sum of
+`OUTPUT_JSON.steps[*].cost.amount`.
+
+### 6.3 Chained steps
 Step N's `input` stores exactly what was sent to the model in step N (including
 anything derived from step N-1). Don't store only the "original" input and
-infer the rest — an auditor must be able to replay each step from `input.steps[N]`.
+infer the rest — an auditor must be able to replay each step from its input.
 
-### 6.5 Size limits (this bites!)
+### 6.4 Size limits (this bites!)
 - Each of `INPUT_JSON` / `OUTPUT_JSON` is capped at **15,000 characters** and
-  **truncated mid-string** (the JSON is then no longer parseable) — keys are
-  serialized **sorted alphabetically**, so what sorts last gets cut first.
-- Therefore: put totals under **`cost`** (sorts before `steps`), and keep per-step
-  `input`/`output` compact. For large documents/images/audio store a reference
-  (id, filename, size, sha256) or a short preview (first ~500 chars) instead of the
-  full body. **Never lose the cost data to truncation.**
+  **truncated mid-string** (the JSON is then no longer parseable). Keys are
+  serialized **sorted alphabetically**, so `request` comes before `steps` in the
+  input and `response` before `steps` in the output — **a large request body or
+  response pushes the steps (and their cost) out first.**
+- Therefore: keep `response` compact, and keep step `input`/`output` compact. For
+  large documents/images/audio, store a reference (id, filename, size, sha256)
+  or a short preview (first ~500 chars) in the step instead of the full body.
+  If clients post very large JSON bodies to an AI endpoint, prefer a file upload
+  (stored as filename/size only) or an id the endpoint resolves. **Never lose
+  the cost data to truncation.**
 - Fields with names such as `token`, `api_key`, `secret`, `password`, `authorization` are masked to `"***"` — keep token *counts* in `*_tokens` keys (e.g. `input_tokens`), not a bare `token` key.
 
-### 6.6 Failures
-- **A step fails but the request continues** (fallback, partial result): record the step with `status:"error"` + `error`, keep going, return normally. Failed paid calls that were still billed keep their `usage`/`cost`.
-- **The request fails entirely**: raise (e.g. `HTTPException`). The library then writes `ERROR` with only `{"error", "exception"}` — **the step trail and cost of calls already made are lost from history**. If cost accountability matters for failed requests, catch at the endpoint boundary, return the normal strict shape *with* the steps — mark the failure **inside** it (the failed step gets `status:"error"` + `error`; put any request-level flag inside the free-form `cost` dict, e.g. `"cost": {..., "failed": true}`) — and set a 4xx/5xx on the HTTP response yourself. Don't add a `failed` key next to `cost`/`steps`: extra keys in `output` are rejected (§6). (Library limitation; a helper is planned.)
+### 6.5 Failures
+- **A step fails but the request continues** (fallback, partial result): record that step with `output.status: "error"` + `output.error`, keep going, return `HistoryResult` normally. Failed paid calls that were still billed keep their `usage`/`cost`.
+- **The request fails entirely — preferred:** catch at the endpoint boundary and still return `HistoryResult`, with the client error as the response and the steps already made:
+  ```python
+  from fastapi.responses import JSONResponse
+  return HistoryResult(
+      response=JSONResponse(status_code=502, content={"detail": "LLM unavailable"}),
+      steps=steps,                      # the calls already made, with their cost
+  )
+  ```
+  The client gets the 502; the row is `COMPLETED` and keeps every step and its cost, with `{"status_code": 502, "body": …}` in `OUTPUT_JSON.response`.
+- **Raising** (e.g. `HTTPException`) also works, but the row is `ERROR` with only `{"error", "exception"}` — **the steps and cost of calls already made are lost from history.** Use it only when no paid call was made yet.
 
 ---
 
 ## 7. Cost — every paid call
 
 ### 7.1 Rules
-1. **Every Gemini call MUST carry `usage` + `cost`** in its output step. This includes retries, fallbacks, and failed-but-billed calls.
-2. **Ollama is free**: `cost = {"amount": 0.0, "billable": false}`. Still record `usage` (token counts) and `latency_ms`.
-3. Any other paid provider added later follows the Gemini rule; only self-hosted/local models are `billable:false`.
+1. **Every Gemini call MUST carry `usage` + `cost` in its step `output`** (§6.2). This includes retries, fallbacks, and failed-but-billed calls.
+2. **Ollama is free**: `cost = {"currency": "USD", "amount": 0.0, "billable": false}`. Still record `usage` (token counts) and `latency_ms`.
+3. Any other paid provider added later follows the Gemini rule; only self-hosted/local models are `billable: false`.
 4. Cost is computed **from the provider's reported usage**, never estimated from prompt length when real counts exist.
-5. `output.cost.total` MUST equal the sum of `steps[].cost.amount`. Currency is `USD`. Use full precision (don't round to cents — a request costs fractions of a cent).
+5. Currency is `USD`. Use full precision (don't round to cents — a request costs fractions of a cent). The library computes no totals: the request's cost is the sum of the steps' `cost.amount`.
 6. Pricing lives in **one place per app** (a `pricing.py` constant table with `pricing_as_of`), **not** inline in endpoints. When Google changes prices, update that one table. **Verify the numbers against Google's current price list; the ones below are illustrative.**
 
 ### 7.2 Where the token counts come from
@@ -364,8 +410,6 @@ Gemini bills **thinking tokens at the output rate** — include them in cost. Au
 ### 7.3 Reference helper (put in your app's `pricing.py`)
 
 ```python
-from datetime import date
-
 PRICING_AS_OF = "2026-11-25"          # update whenever the table is re-verified
 # USD per 1,000,000 tokens — ILLUSTRATIVE, verify against the provider's price list
 GEMINI_PRICES = {
@@ -380,14 +424,13 @@ def step_cost(provider: str, model: str, usage: dict) -> dict:
     if price is None:
         # NEVER silently report 0 for a paid model — surface it
         return {"currency": "USD", "amount": None, "billable": True,
-                "note": f"no price configured for {model}"}
+                "note": f"no price configured for {model}", "pricing_as_of": PRICING_AS_OF}
     out_tokens = usage["output_tokens"] + usage.get("thinking_tokens", 0)
     amount = (usage["input_tokens"] * price["input"] + out_tokens * price["output"]) / 1_000_000
-    return {"currency": "USD", "amount": amount, "billable": True}
+    return {"currency": "USD", "amount": amount, "billable": True, "pricing_as_of": PRICING_AS_OF}
 ```
 
 An unknown paid model must produce `amount: null` + a note — **never `0`**, which would look like "free".
-Totals skip `null` and set `output.cost.incomplete = true` so it's visible.
 
 ---
 
@@ -557,7 +600,7 @@ except DbApiError as e:
 ## 9. Security and data handling
 
 - Never log, return, or store `cfg["api_key"]`. Log `cfg["api_key_meta"]` (already redacted) if you need to identify the key used.
-- Don't put PHI beyond what the audit needs into `input`/`output`; prefer references (ids) over raw patient text where the full content already lives elsewhere. History is shared audit data, retained long term.
+- Don't put PHI beyond what the audit needs into step `input`/`output` or the `response`; prefer references (ids) over raw patient text where the full content already lives elsewhere. Remember the request body is stored automatically (§6). History is shared audit data, retained long term.
 - `DB_ACCESS_KEY` is a secret: keep in `.env`/secret store, never commit, never log. DB access rules: §8.
 - `get_model_config` errors (`ModelLookupError`, `AppNotRegisteredError`, `AmbiguousModelError`) are platform data problems — map them to **503**, not 500.
 
@@ -567,54 +610,49 @@ except DbApiError as e:
 
 ```python
 import time
-from fastapi import FastAPI, Request
+from typing import Optional
+from fastapi import FastAPI
 from pydantic import BaseModel
-from aicore import add_health_endpoint, ai_history, get_model_config
-from pricing import step_cost, PRICING_AS_OF       # your app's pricing table
+from aicore import HistoryResult, add_health_endpoint, ai_history, get_model_config
+from pricing import step_cost                      # your app's pricing table (§7.3)
 
 app = FastAPI()                       # APP_ID=13 in .env
 add_health_endpoint(app)              # probes the URLs this app uses
 
 class Req(BaseModel):
     note: str
-    mrno: str; requested_by: str; org_id: int; zon_id: int; loc_id: int
+    mrno: Optional[str] = None        # audit fields: stored when sent, NULL when not
+    requested_by: Optional[str] = None
+    org_id: Optional[int] = None; zon_id: Optional[int] = None; loc_id: Optional[int] = None
+
+def llm_step(name: str, purpose: str, prompt: str) -> dict:
+    """One LLM call → one history step {"input", "output"} (§6.2)."""
+    cfg = get_model_config(purpose=purpose)              # per step, per request
+    t0 = time.monotonic()
+    text, usage = call_llm(cfg, prompt)                  # your wrapper → (text, usage dict)
+    return {
+        "input":  {"name": name, "type": "llm", "provider": cfg["provider"],
+                   "model": cfg["model_name"], "purpose": purpose,
+                   "params": {"temperature": cfg["temperature"]}, "prompt": prompt[:2000]},
+        "output": {"status": "ok", "text": text, "usage": usage,
+                   "cost": step_cost(cfg["provider"], cfg["model_name"], usage),
+                   "latency_ms": int((time.monotonic() - t0) * 1000), "error": None},
+    }
 
 @app.post("/summarize")
 @ai_history(task_type="SUMMARIZE_NOTE")
-async def summarize(req: Req, request: Request):
-    in_steps, out_steps = [], []
-
-    def run(n, name, purpose, prompt):
-        cfg = get_model_config(purpose=purpose)              # per step, per request
-        t0 = time.monotonic()
-        text, usage = call_llm(cfg, prompt)                     # your wrapper → (text, usage dict)
-        in_steps.append({"step": n, "name": name, "type": "llm",
-            "provider": cfg["provider"], "model": cfg["model_name"], "purpose": purpose,
-            "params": {"temperature": cfg["temperature"]}, "input": prompt[:2000]})
-        out_steps.append({"step": n, "name": name, "type": "llm", "status": "ok",
-            "provider": cfg["provider"], "model": cfg["model_name"], "output": text,
-            "usage": usage, "cost": step_cost(cfg["provider"], cfg["model_name"], usage),
-            "latency_ms": int((time.monotonic() - t0) * 1000), "error": None})
-        return text
-
-    entities = run(1, "extract_entities", "EXTRACT_ENTITIES", f"Extract entities:\n{req.note}")
-    summary  = run(2, "summarize",        "SUMMARIZE",        f"Summarize using:\n{entities}")
-
-    amounts = [s["cost"]["amount"] for s in out_steps]
-    by_prov = {}
-    for s in out_steps:
-        by_prov[s["provider"]] = by_prov.get(s["provider"], 0.0) + (s["cost"]["amount"] or 0.0)
-    return {
-        "input":  {"request": {"note_chars": len(req.note), "mrno": req.mrno}, "steps": in_steps},
-        "output": {"cost": {"currency": "USD",
-                            "total": sum(a for a in amounts if a is not None),
-                            "by_provider": by_prov,
-                            "total_tokens": sum(s["usage"]["total_tokens"] for s in out_steps),
-                            "incomplete": any(a is None for a in amounts),
-                            "pricing_as_of": PRICING_AS_OF},
-                   "steps": out_steps},
-    }                                          # nothing else — the client reads output.steps[-1]["output"]
+async def summarize(req: Req):
+    s1 = llm_step("extract_entities", "EXTRACT_ENTITIES", f"Extract entities:\n{req.note}")
+    s2 = llm_step("summarize", "SUMMARIZE", f"Summarize using:\n{s1['output']['text']}")
+    return HistoryResult(
+        response={"summary": s2["output"]["text"]},     # what the client gets — your own shape
+        steps=[s1, s2],
+    )
 ```
+
+The request body (note + audit fields) is captured by the decorator; the row
+gets `INPUT_JSON = {"request": …, "steps": [s1.input, s2.input]}` and
+`OUTPUT_JSON = {"response": {"summary": …}, "steps": [s1.output, s2.output]}`.
 
 ---
 
@@ -627,16 +665,18 @@ async def summarize(req: Req, request: Request):
 | `ModelLookupError` | no row for (app_id, purpose) | map to 503 | register in AICORE |
 | `AppNotRegisteredError` | app_id not registered | map to 503 | contact platform team |
 | `AmbiguousModelError` | >1 config rows (data problem) | map to 503 | contact platform team |
-| `AIHistoryContextError` | 5 audit fields missing | **automatic 400** | client must send them |
-| `AiHistoryFormatError` | handler broke return contract | **automatic 400** | fix the endpoint |
+| `AiHistoryFormatError` | handler did not return a valid `HistoryResult` (or returned a stream) | **automatic 400** + `ERROR` row | fix the endpoint |
 
 Common mistakes:
 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `ValueError: task_type is REQUIRED` at import | empty/missing `task_type` | add a meaningful `task_type` |
-| 400 `missing: mr_no, loc_id` | client doesn't send audit fields | add them to Form/body/headers |
-| 400 `@ai_history contract violated` | return shape wrong (extra top-level key, string/list instead of `request`/`steps`/`cost`, step numbers off, input/output step counts differ) | read the `Problems found:` list in the message and fix to the §6 shape — **no extra keys** |
+| `MRNO` / `ORG_ID` … NULL in history | the client didn't send that field, or it is nested deeper in the body | send it (form, JSON, query or `x-…` header), or map it on the decorator (§5.3) |
+| 400 `@ai_history contract violated` | the handler returned a dict/list/string instead of `HistoryResult`, or a step is not `{"input", "output"}` (missing key, extra key, not a dict) | read the `Problems found:` list in the message and fix to the §6 shape |
+| log `ai_history: insert failed … 403 forbidden … 'ai_history_insert'` | the app's key may not call the history saved query | ask the admin to grant `ai_history_insert` to the key (§5.6) |
+| log `no enabled DB Access API endpoint has environment 'dev'` | no endpoint in the published config is tagged with your `APP_ENV` | tag the endpoints in `db_access_conf.json`, re-encrypt and publish; check with `python -m aicore --discovery` |
+| route returns 200 but no history row | a history write failure is only logged | read logger `aicore.history` for the `insert failed` line |
 | route function named `model_config` misbehaves | FastAPI reserved name | rename the function |
 | `/health` green but app broken | the model isn't registered (active) for this `APP_ID`, or has no URL, so nothing is probed | register the model/URL in the registry |
 | `AppIdMissingError` | `APP_ID` not in `.env` / environment | add `APP_ID=<id>` |
@@ -647,7 +687,7 @@ Common mistakes:
 
 1. `pip install` aicore; add the five required settings (`APP_ID`, `DB_ACCESS_KEY`, `DB_CONFIG_PASSWORD`, `LOCATION_ID`, `APP_ENV`) to `.env`; run `python -m aicore <id> <purpose>`.
 2. **Replace hand-rolled model config / hardcoded keys** (`MODEL=…`, `API_KEY=…`, `URL=…`, `TEMP=…`) with `get_model_config(purpose=...)`; delete the old constants/env keys. Put `APP_ID=<id>` in `.env` — the single source of the app id.
-3. **Wrap each AI endpoint:** route → `@ai_history(task_type)` → handler; make the 5 audit fields reach it (Form, JSON, query, or `x-mr-no`/`x-user`/`x-org`/`x-zon`/`x-loc` headers); change the return to the step-wise `{"input", "output"}` (§6) with cost (§7).
+3. **Wrap each AI endpoint:** route → `@ai_history(task_type)` → handler; wrap **every** return in `HistoryResult(response=<the existing response, unchanged>, steps=[…])` with one `{"input", "output"}` step per LLM call (§6) carrying its cost (§7). The frontend needs no change. Have clients send the audit fields where they have them (form, JSON, query or `x-…` headers).
 4. **Wire `/health`** (§4).
 5. **Remove direct DB access** — follow the cleanup list in §8.3 (Instant Client dir, Dockerfile steps, DB credentials, driver imports).
 6. Walk the checklist in §13.
@@ -659,13 +699,13 @@ Before/after of an endpoint:
 async def transcribe(note: UploadFile, requested_by: str = Form(...)):
     return {"summary": call_llm(note)}
 
-# AFTER
+# AFTER — same response for the client, plus history
 @app.post("/transcribe")
 @ai_history(task_type="TRANSCRIBE")
-async def transcribe(note: UploadFile, mrno: str = Form(...), requested_by: str = Form(...),
-                     org_id: int = Form(...), zon_id: int = Form(...), loc_id: int = Form(...)):
-    ...                      # steps + cost as in §10
-    return {"input": {...}, "output": {...}}      # only these two keys (§6)
+async def transcribe(note: UploadFile, requested_by: str = Form(...),
+                     mrno: Optional[str] = Form(None)):              # audit fields: optional
+    step = llm_step("transcribe", "TRANSCRIBE", await read_text(note))   # as in §10
+    return HistoryResult(response={"summary": step["output"]["text"]}, steps=[step])
 ```
 
 ---
@@ -675,10 +715,10 @@ async def transcribe(note: UploadFile, mrno: str = Form(...), requested_by: str 
 1. `/health` present (no arguments needed beyond `APP_ID` in `.env`); 503 on dead host.
 2. No hardcoded model/key/URL; `get_model_config` per request; purposes registered in AICORE.
 3. Every AI endpoint: route → `@ai_history` → handler; non-empty `task_type`.
-4. Every `@ai_history` endpoint returns `input.request`, `input.steps[]`, `output.cost`, `output.steps[]`; step numbers match 1:1.
-5. Gemini steps have `usage` + numeric `cost.amount`; Ollama steps `amount: 0.0`; `cost.total` equals the sum.
-6. Multi-call endpoints: retries/fallbacks appear as their own steps.
-7. Payloads fit the 15,000-char cap (references/previews for large content); cost sorts before steps.
+4. Every return path of every `@ai_history` endpoint is `HistoryResult(response=…, steps=[{"input", "output"}, …])`; `response` is the client's existing shape.
+5. Step content follows §6.2: Gemini steps have `usage` + numeric `cost.amount` in `output`; Ollama / tool steps `amount: 0.0`.
+6. Multi-call endpoints: retries/fallbacks appear as their own steps; full-request failures after a paid call return `HistoryResult` with an error response (§6.5), not a bare raise.
+7. Payloads fit the 15,000-char cap (references/previews for large content; compact `response`).
 8. **No direct DB access:** no `oracledb`/driver imports, no `DB_HOST…DB_PASSWORD`, no Instant Client dir, no Oracle steps in the Dockerfile; data via `query()/execute()` only.
 9. No secrets in payloads or logs; pricing table has `pricing_as_of` and every model in use.
 
@@ -709,9 +749,9 @@ one thing mentioned.** Partial checks miss the conflicts that matter.
 | A | **Setup (§1)** | aicore installed; `.env` has `APP_ID`, `DB_CONFIG_PASSWORD`, `DB_ACCESS_KEY`, `APP_ENV`, `LOCATION_ID`; no `DB_API_URL`; legacy imports (`lib.ai`, `ai_core`) → `from aicore import …`; imports of internals (`_Record`, `_hist_*`, `aicore.db`) |
 | B | **Model config (§3)** | hardcoded model names (`gemini-…`, `llama…`), API keys (`AIza…`, `API_KEY=`), provider URLs (`generativelanguage…`, `:11434`), temperature/params constants, `.env` model keys → `get_model_config(purpose)` **per request** (not cached at import) |
 | C | **Health (§4)** | **`add_health_endpoint(app)` present exactly once, in EVERY app, even one with no AI endpoint** (missing = FAIL); hand-rolled `/health`/`/healthz`/`/ping`; `@ai_history` on it; removed old args (`providers=`); **prefix rule (§4):** app already has a base path → health under the same one; app has none → must use `prefix="/api/v1/{app_name}"` (bare `/health` on an unprefixed app = FAIL) |
-| D | **Every AI endpoint (§5)** | **every route that makes an LLM call MUST have `@ai_history`** — trace each route's call chain (helpers, services, background hand-offs), not just the route body: any path reaching `get_model_config`, a Gemini/Ollama/OpenAI SDK or `httpx` call to an LLM URL means the route is an AI endpoint; a route without the decorator is a FAIL. **Streaming routes (`StreamingResponse`, SSE, generators) cannot use `@ai_history` yet (§5.5):** report each one as a FAIL with the fix "make it non-streaming and return the strict shape" (or an owner-approved exception) — never mark it PASS. Correct form: `@route` → `@ai_history(task_type)` → handler, non-empty `task_type`; the 5 audit fields reach it; `@ai_history` NOT on non-AI endpoints, helpers or `/health`; handler not named `model_config` |
-| E | **Return shape (§6, enforced)** | check **every `return`** in each `@ai_history` handler (incl. early/error returns): only `input`+`output`; `input`={`request`,`steps`}; `output`={`cost`,`steps`}; steps are dicts numbered 1..N with `input`/`output`; counts match; **no extra top-level keys** (`summary`, `status`, …); retries/fallbacks as separate steps; payloads within 15,000 chars; failures handled per §6.6 |
-| F | **Cost (§7)** | every Gemini step has `usage` + numeric `cost.amount`; Ollama `0.0`; `cost.total` = sum; `pricing_as_of`; pricing table covers every model |
+| D | **Every AI endpoint (§5)** | **every route that makes an LLM call MUST have `@ai_history`** — trace each route's call chain (helpers, services, background hand-offs), not just the route body: any path reaching `get_model_config`, a Gemini/Ollama/OpenAI SDK or `httpx` call to an LLM URL means the route is an AI endpoint; a route without the decorator is a FAIL. **Streaming routes (`StreamingResponse`, SSE, generators) cannot use `@ai_history` yet (§5.5):** report each one as a FAIL with the fix "make it non-streaming and return `HistoryResult`" (or an owner-approved exception) — never mark it PASS. Correct form: `@route` → `@ai_history(task_type)` → handler, non-empty `task_type`; audit fields sent by clients where available (NULL otherwise — not a FAIL); `@ai_history` NOT on non-AI endpoints, helpers or `/health`; handler not named `model_config` |
+| E | **Return shape (§6, enforced)** | check **every `return`** in each `@ai_history` handler (incl. early/error returns): a `HistoryResult` — a plain dict, the old `{"input", "output"}` shape, or a bare value is a FAIL; `response` = the client's shape; each step is exactly `{"input", "output"}`; one step per LLM call, retries/fallbacks as separate steps; step content per §6.2 (name, type, provider, model, params, prompt / status, result, usage, cost, latency_ms, error); payloads within 15,000 chars; failures handled per §6.5 |
+| F | **Cost (§7)** | every Gemini step's `output` has `usage` + numeric `cost.amount`; Ollama / tool steps `0.0`; unknown model → `amount: null` + note, never `0`; `pricing_as_of`; pricing table covers every model |
 | G | **Database (§8)** | **any direct DB connection = FAIL; remove completely:** driver/ORM imports (`oracledb`, `cx_Oracle`, SQLAlchemy, `psycopg`, `pyodbc`), DSN/engine/pool/session code, `DB_HOST…DB_PASSWORD`/`DB_SERVICE_NAME`/`ORACLE_*` in `.env`, `.env.example`, compose, CI, Helm, settings defaults and README, Instant Client folder, Oracle layers in the Dockerfile, `tnsnames.ora`/wallets, `SELECT 1 FROM DUAL` pings. **Any raw SQL string outside `custom_query`/`custom_execute` = FAIL** (`cursor.execute`, `text(...)`, f-string SQL, executed `.sql` files) → replace with `query("<saved_name>", params)` / `execute(...)` imported from `aicore` (not `aicore.db`); list the SQL needing a new saved query for the admin. Also: `select *`, unbounded scans, `DELETE`/`MERGE`/DDL via `custom_execute`; repeated ad-hoc custom SQL that should be a saved query; missing `DbApiError` handling. After the audit, the project's only DB settings must be `APP_ID`, `DB_ACCESS_KEY`, `DB_CONFIG_PASSWORD`, `LOCATION_ID`, `APP_ENV` (+ optional `GITHUB_CONFIGURATION_URL`, `DB_CONFIG_PROXY`) |
 | H | **Security (§9)** | secrets/keys/tokens in `input`/`output`/logs; bare `token` key (use `*_tokens`); raw PHI where an id would do |
 | I | **Production flags** | `TRACKING_ENABLED=false` in any non-dev config |
@@ -721,11 +761,12 @@ one thing mentioned.** Partial checks miss the conflicts that matter.
 2. **Findings**, grouped by area, each with: `file:line` · what the code does now ·
    what the standard requires (cite the § number) · the **exact change** to make
    (small before/after snippet for return shapes and model config).
-3. **Needs a decision:** items where the right fix depends on the user (e.g. a
-   field the client currently reads from an extra top-level key — it must move
-   into `output.steps[...]`, and the client must be updated).
+3. **Needs a decision:** items where the right fix depends on the user (e.g.
+   which audit fields a client can send, or whether a large request body should
+   become a file upload / id to stay within the size cap).
 4. **Not verified** list, then an offer: "fix all / fix by area / just the report".
 
 When fixing afterwards, re-run the check on what you changed (import the app,
-hit the endpoint, confirm a 400 on a bad request and a `PROCESSING → COMPLETED`
-row on a good one) and say plainly what was and wasn't tested.
+hit the endpoint, confirm the client still gets its old response, and one
+`COMPLETED` row with the request, response and steps) and say plainly what was
+and wasn't tested.

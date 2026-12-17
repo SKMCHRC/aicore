@@ -4,10 +4,11 @@ Public API (re-exported here — import from ``aicore``):
 
     get_model_config(purpose, app_id=None)   → dict  (app_id defaults to APP_ID in .env)   (alias: get_model_conf)
     @ai_history(task_type=...)   → endpoint tracking decorator
+    HistoryResult(response, steps=[{"input", "output"}])   → what a tracked handler returns
 
 Exceptions:
     ModelLookupError, AppNotRegisteredError, AmbiguousModelError
-    AiHistoryFormatError, AIHistoryContextError
+    AiHistoryFormatError
     DbConfigError, AppIdMissingError
 
 Lower-level pieces (import from their modules):
@@ -39,7 +40,7 @@ from .models import (
     get_model_conf, get_model_config,
 )
 from .history import (
-    AI_HISTORY_REQUIRED_FIELDS, AIHistoryContextError, AiHistoryFormatError,
+    AI_HISTORY_FIELDS, AiHistoryFormatError,
     HistoryResult, ai_history,
 )
 from .serialize import dumps_truncated, mask_secrets, request_meta, to_jsonable
@@ -48,7 +49,7 @@ from .health import (
     health_payload, health_router,
 )
 
-__version__ = "4.1.0"
+__version__ = "5.0.0"
 
 __all__ = [
     # resolver
@@ -56,7 +57,7 @@ __all__ = [
     "ModelLookupError", "AppNotRegisteredError", "AmbiguousModelError",
     # tracking
     "ai_history", "HistoryResult",
-    "AiHistoryFormatError", "AIHistoryContextError", "AI_HISTORY_REQUIRED_FIELDS",
+    "AiHistoryFormatError", "AI_HISTORY_FIELDS",
     # db layer
     # (query/execute = DB Access API by saved-query NAME; direct SQL lives in aicore.db)
     "query", "execute", "custom_query", "custom_execute", "configure_db_api",

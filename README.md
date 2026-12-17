@@ -126,31 +126,31 @@ python -c "from aicore import query; print(query('patient_by_mrno', mrno='123456
 **b) Minimal app** — save as `main.py`:
 
 ```python
-from fastapi import FastAPI, Request
+from typing import Optional
+from fastapi import FastAPI
 from pydantic import BaseModel
-from aicore import add_health_endpoint, ai_history
+from aicore import HistoryResult, add_health_endpoint, ai_history
 
 app = FastAPI()                                # APP_ID is read from .env
 # MANDATORY. This app has no base path, so it mounts health under /api/v1/<app_name>.
 add_health_endpoint(app, prefix="/api/v1/ask-test")   # GET /api/v1/ask-test/health
 
 class Req(BaseModel):
-    question: str      # the 5 audit fields arrive as headers (below)
+    question: str
+    mrno: Optional[str] = None # audit fields: stored when sent (body, form, query or x- headers), NULL when not
 
 @app.post("/ask")
 @ai_history(task_type="ASK_TEST")
-async def ask(req: Req, request: Request):
+async def ask(req: Req):
     # stub step — replace with get_model_config(purpose="<PURPOSE>") + a real LLM call.
-    # The return shape is ENFORCED: exactly {"input": {request, steps}, "output": {cost, steps}}
-    # — no other keys (a stray key → HTTP 400). The client reads the result from output.steps.
-    return {
-        "input":  {"request": {"q_chars": len(req.question)},
-                   "steps": [{"step": 1, "name": "echo", "type": "tool", "input": req.question}]},
-        "output": {"cost": {"currency": "USD", "total": 0.0},
-                   "steps": [{"step": 1, "name": "echo", "type": "tool", "status": "ok",
-                              "output": req.question.upper(),
-                              "cost": {"amount": 0.0, "billable": False}, "latency_ms": 0}]},
-    }
+    answer = req.question.upper()
+    step = {"input":  {"name": "echo", "type": "tool", "prompt": req.question},
+            "output": {"status": "ok", "text": answer,
+                       "cost": {"currency": "USD", "amount": 0.0, "billable": False},
+                       "latency_ms": 0}}
+    # ENFORCED: every return is HistoryResult. `response` is what the client gets (any shape);
+    # each step is exactly {"input", "output"}. A plain dict → HTTP 400.
+    return HistoryResult(response={"answer": answer}, steps=[step])
 ```
 
 Run it and hit it:
@@ -161,20 +161,21 @@ uvicorn main:app --port 8000
 # 1) health → 200 {"status":"healthy",...}  (503 if the LLM host is unreachable)
 curl -i http://localhost:8000/api/v1/ask-test/health
 
-# 2) missing audit fields → 400 listing exactly what is missing
+# 2) → 200 {"answer":"HI"}  and one COMPLETED history row (audit columns NULL: none sent)
 curl -i -X POST http://localhost:8000/ask -H "content-type: application/json" -d '{"question":"hi"}'
 
-# 3) with the 5 audit fields → 200 {"input":{...},"output":{"cost":{...},"steps":[{... "output":"HI" ...}]}}
-#    and a PROCESSING→COMPLETED history row
+# 3) with audit fields (here as headers; body/form/query work too) → same response,
+#    MRNO/REQUESTED_BY/ORG_ID/ZON_ID/LOC_ID filled in the row
 curl -i -X POST http://localhost:8000/ask -H "content-type: application/json" \
   -H "x-mr-no: 1234567" -H "x-user: dr.smith" -H "x-org: 1" -H "x-zon: 1" -H "x-loc: 1" \
   -d '{"question":"hi"}'
 ```
 
-Expected: `/health` 200, request 2 → **400**, request 3 → **200**. If `DB_CONFIG_PASSWORD` /
-`DB_ACCESS_KEY` are not set the app still answers, but the history write fails and is
-only logged (`ai_history: start_request failed`) — set them to see rows in
-the audit-history table.
+The row stores `INPUT_JSON = {"request": {method, path, query, body}, "steps": [step inputs]}`
+and `OUTPUT_JSON = {"response": {"answer": "HI"}, "steps": [step outputs]}` — one INSERT when
+the call ends. If the row doesn't appear, the write failed and was only logged
+(`ai_history: insert failed`): check `DB_CONFIG_PASSWORD` / `DB_ACCESS_KEY`, and that your
+key may call the saved query `ai_history_insert` (SQL in §5.6 of the skill).
 
 Same check without a server (pytest-style):
 
@@ -184,17 +185,14 @@ from main import app
 
 c = TestClient(app)
 assert c.get("/api/v1/ask-test/health").status_code in (200, 503)
-assert c.post("/ask", json={"question": "hi"}).status_code == 400
-h = {"x-mr-no": "1", "x-user": "u", "x-org": "1", "x-zon": "1", "x-loc": "1"}
-body = c.post("/ask", json={"question": "hi"}, headers=h).json()
-assert set(body) == {"input", "output"}                  # nothing else is allowed
-assert body["output"]["steps"][-1]["output"] == "HI"
+r = c.post("/ask", json={"question": "hi"})
+assert r.status_code == 200 and r.json() == {"answer": "HI"}     # the client's own shape
 ```
 
 ## 5. Using it in an app
 
 ```python
-from aicore import (get_model_config, ai_history, add_health_endpoint,
+from aicore import (get_model_config, ai_history, HistoryResult, add_health_endpoint,
                     query, execute, custom_query, custom_execute, DbApiError)
 
 add_health_endpoint(app)                         # MANDATORY; probes the URLs this APP_ID uses
@@ -212,16 +210,21 @@ n    = custom_execute("update myapp.notes set note = :n where id = :i", {"n": "x
 ```
 
 Key rules (details in the skill):
-- Every route that makes an LLM call uses `@ai_history` and returns **exactly**
-  `{"input": {"request","steps"}, "output": {"cost","steps"}}` — enforced (HTTP 400 otherwise).
+- Every route that makes an LLM call uses `@ai_history` and **every** return is
+  `HistoryResult(response=<client response, any shape>, steps=[{"input": …, "output": …}, …])`
+  — one step per LLM call, with its usage and cost in the step output. Enforced (HTTP 400
+  otherwise). The request is captured automatically; the client still gets only `response`.
+- Audit fields (`mrno, requested_by, org_id, zon_id, loc_id`) are taken from the request
+  when present, NULL when not.
 - **Streaming responses are not supported by `@ai_history` yet** — use a normal
   (non-streaming) response for audited LLM endpoints.
 - Model name/key/URL always from `get_model_config(...)`; never hardcoded.
 - No database connection and no raw SQL in apps — only `query` / `execute`
   (and `custom_query` / `custom_execute` where the admin enabled them).
 
-**Full usage guide + mandatory app rules (health check, `@ai_history`, step-wise
-input/output, cost per call, API-only DB access, migration, review checklist):
+**Full usage guide + mandatory app rules (health check, `@ai_history` +
+`HistoryResult`, step content and cost per call, API-only DB access, migration,
+review checklist):
 [`aicore/SKILL.md`](aicore/SKILL.md) — one file for humans and AI agents.**
 
 Project conventions and change log live in the local `AGENT.md` (not part of the published repo).
