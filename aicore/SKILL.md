@@ -51,10 +51,19 @@ pip install fastapi                                        # your web framework,
 `.env` at the project root (or point `LIB_AI_ENV_FILE` at it). Real environment variables win over the file.
 
 ```env
-DB_API_URL=http://<api-host>:<port>     # DB Access API
-DB_ACCESS_KEY=<your-access-key>                 # per-application key — SECRET, never commit
-APP_ID=13                            # YOUR registry app id — REQUIRED; missing → AppIdMissingError
-# optional: DB_API_TIMEOUT=200  DB_API_RETRIES=4
+# --- REQUIRED: missing any → RequiredEnvMissingError (add_health_endpoint at startup, and every DB call)
+APP_ID=13                               # YOUR registry app id (integer)
+DB_ACCESS_KEY=<your-access-key>         # per-application key — SECRET, never commit
+DB_CONFIG_PASSWORD=<config-password>    # decrypts the central endpoint config — SECRET, never commit
+LOCATION_ID=1                           # app's location id; endpoints there are tried first (1 == 001)
+APP_ENV=live                            # dev | qa | live: only endpoints with this "environment" are used
+# DB_API_URL is NOT used: the API endpoint always comes from the encrypted config
+
+# --- OPTIONAL
+# GITHUB_CONFIGURATION_URL=<other config location>   default: https://raw.githubusercontent.com/pydashninja/configuration/main/db_access_conf.json
+# DB_CONFIG_PROXY=http://<proxy>:<port>   GitHub download only; not set → the machine's proxy settings
+# DB_CONFIG_GITHUB_TOKEN=<read-only token, faster updates>   DB_API_CA_BUNDLE=<internal CA .crt>
+# DB_API_TIMEOUT=200  DB_API_RETRIES=4
 # dev only: TRACKING_ENABLED=false     (NEVER in production)
 ```
 
@@ -404,10 +413,12 @@ query *name* + parameters over HTTP.
 ### 8.2 How to do it
 
 ```env
-# .env — the ONLY database-related settings an app has
-DB_API_URL=http://<api-host>:<port>
-DB_ACCESS_KEY=<your-access-key>            # per-application key; secret, never commit
-APP_ID=13                                  # your registry app id
+# .env — the ONLY database-related settings an app has (all five REQUIRED)
+APP_ID=13
+DB_ACCESS_KEY=<your-access-key>
+DB_CONFIG_PASSWORD=<config-password>
+LOCATION_ID=1
+APP_ENV=live
 # optional: DB_API_TIMEOUT=200  DB_API_RETRIES=4
 ```
 
@@ -438,12 +449,12 @@ Rules:
 5. Retry behaviour is built in: 429/503 are retried with backoff; **writes are never retried after a network error or timeout** (they may have committed). Don't add your own blind retry around `execute`.
 6. Large results: check `.has_more` — a query may return a capped page.
 7. Don't open a transaction across calls: each API call is its own DB session. Design writes as one saved query per atomic operation (ask the admin for a combined query if you need two statements to succeed together).
-8. Model lookups (`get_model_config`) and history (`@ai_history`) already use this API internally — they need **only** `DB_API_URL` + `DB_ACCESS_KEY`, nothing else.
+8. Model lookups (`get_model_config`) and history (`@ai_history`) already use this API internally — they need **only** the five required settings (`APP_ID`, `DB_ACCESS_KEY`, `DB_CONFIG_PASSWORD`, `LOCATION_ID`, `APP_ENV`), nothing else.
 
 ### 8.3 Cleanup when migrating an existing app
 - [ ] Delete the **Oracle Instant Client directory** from the repo/project (e.g. `instantclient_*`) and any `ORACLE_CLIENT_LIB_DIR` reference.
 - [ ] **Dockerfile:** remove every Instant Client step — downloading/unzipping `instantclient-*.zip`, `libaio`, `ldconfig`, `LD_LIBRARY_PATH` / `ORACLE_HOME` / `TNS_ADMIN` env, `COPY instantclient...`. The image needs none of it.
-- [ ] Remove DB credentials (`DB_HOST`…`DB_PASSWORD`) from `.env`, compose files, CI secrets and deployment config; add `DB_API_URL` + `DB_ACCESS_KEY`.
+- [ ] Remove DB credentials (`DB_HOST`…`DB_PASSWORD`) from `.env`, compose files, CI secrets and deployment config; add the five required settings (`APP_ID`, `DB_ACCESS_KEY`, `DB_CONFIG_PASSWORD`, `LOCATION_ID`, `APP_ENV`).
 - [ ] Remove `oracledb` / `cx_Oracle` / ORM + driver imports and pool/connection modules from the app; replace each SQL call with a saved-query call (`query` / `execute`).
 - [ ] Remove `tnsnames.ora` / wallet files if present.
 - [ ] Network: the app container/host only needs to reach the DB Access API host and the LLM hosts — close any direct route to the Oracle listener (port 1521).
@@ -506,11 +517,13 @@ except DbApiError as e:
 ### 8.5 Running it simply (smoke test in 1 minute)
 
 1. Install: `pip install git+<repo-url>` (or `pip install -e .` in this repo).
-2. Put the two settings in `.env` at the project root (or export them):
+2. Put the five required settings in `.env` at the project root (or export them):
    ```env
-   DB_API_URL=http://<api-host>:<port>
-   DB_ACCESS_KEY=<your-access-key>
    APP_ID=13
+   DB_ACCESS_KEY=<your-access-key>
+   DB_CONFIG_PASSWORD=<config-password>
+   LOCATION_ID=1
+   APP_ENV=live
    ```
 3. Run from a terminal, no app needed:
    ```bash
@@ -530,7 +543,9 @@ except DbApiError as e:
 4. Reading the failure:
    | you see | meaning / fix |
    |---|---|
-   | `DbConfigError: Missing DB API env vars` | `DB_API_URL` / `DB_ACCESS_KEY` not set or `.env` not found (set `LIB_AI_ENV_FILE` to the file path) |
+   | `DiscoveryError: cannot decrypt config` | wrong `DB_CONFIG_PASSWORD` — run `python -m aicore --discovery` |
+   | `DiscoveryError: no healthy DB Access API endpoint` | every endpoint failed its health check; the message lists each one and why (SSL → set `DB_API_CA_BUNDLE`) |
+   | `RequiredEnvMissingError: missing required settings` | one of `APP_ID`, `DB_ACCESS_KEY`, `DB_CONFIG_PASSWORD`, `LOCATION_ID`, `APP_ENV` not set (the message lists which), or `.env` not found (set `LIB_AI_ENV_FILE` to the file path) |
    | `DbApiError 0 network_error` | app host can't reach the API host/port |
    | `DbApiError 401/403 … forbidden` | wrong key, or key lacks Custom read/write or INSERT/UPDATE |
    | `DbApiError … invalid_request` | unknown query name, missing/extra bind, or statement type refused |
@@ -607,7 +622,7 @@ async def summarize(req: Req, request: Request):
 
 | Exception (from `aicore`) | when | HTTP (FastAPI) | action |
 |---|---|---|---|
-| `DbConfigError` | `DB_API_URL` / `DB_ACCESS_KEY` missing | — | fix `.env` |
+| `RequiredEnvMissingError` (a `DbConfigError`) | any of `APP_ID`, `DB_ACCESS_KEY`, `DB_CONFIG_PASSWORD`, `LOCATION_ID`, `APP_ENV` missing, or `APP_ID` not an integer | — (raised at startup by `add_health_endpoint`) | fix `.env` |
 | `DbApiError` | any DB Access API failure (`.status .code .message .request_id`) | 500 unless mapped | branch on `.code`; log `.request_id` |
 | `ModelLookupError` | no row for (app_id, purpose) | map to 503 | register in AICORE |
 | `AppNotRegisteredError` | app_id not registered | map to 503 | contact platform team |
@@ -630,7 +645,7 @@ Common mistakes:
 
 ## 12. Migrating an EXISTING codebase
 
-1. `pip install` aicore; add `DB_API_URL` + `DB_ACCESS_KEY` to `.env`; run `python -m aicore <id> <purpose>`.
+1. `pip install` aicore; add the five required settings (`APP_ID`, `DB_ACCESS_KEY`, `DB_CONFIG_PASSWORD`, `LOCATION_ID`, `APP_ENV`) to `.env`; run `python -m aicore <id> <purpose>`.
 2. **Replace hand-rolled model config / hardcoded keys** (`MODEL=…`, `API_KEY=…`, `URL=…`, `TEMP=…`) with `get_model_config(purpose=...)`; delete the old constants/env keys. Put `APP_ID=<id>` in `.env` — the single source of the app id.
 3. **Wrap each AI endpoint:** route → `@ai_history(task_type)` → handler; make the 5 audit fields reach it (Form, JSON, query, or `x-mr-no`/`x-user`/`x-org`/`x-zon`/`x-loc` headers); change the return to the step-wise `{"input", "output"}` (§6) with cost (§7).
 4. **Wire `/health`** (§4).
@@ -691,13 +706,13 @@ one thing mentioned.** Partial checks miss the conflicts that matter.
 ### 14.2 What to check (each maps to a section of this guide)
 | # | Area | Look for → standard |
 |---|---|---|
-| A | **Setup (§1)** | aicore installed; `.env` has `APP_ID`, `DB_API_URL`, `DB_ACCESS_KEY`; legacy imports (`lib.ai`, `ai_core`) → `from aicore import …`; imports of internals (`_Record`, `_hist_*`, `aicore.db`) |
+| A | **Setup (§1)** | aicore installed; `.env` has `APP_ID`, `DB_CONFIG_PASSWORD`, `DB_ACCESS_KEY`, `APP_ENV`, `LOCATION_ID`; no `DB_API_URL`; legacy imports (`lib.ai`, `ai_core`) → `from aicore import …`; imports of internals (`_Record`, `_hist_*`, `aicore.db`) |
 | B | **Model config (§3)** | hardcoded model names (`gemini-…`, `llama…`), API keys (`AIza…`, `API_KEY=`), provider URLs (`generativelanguage…`, `:11434`), temperature/params constants, `.env` model keys → `get_model_config(purpose)` **per request** (not cached at import) |
 | C | **Health (§4)** | **`add_health_endpoint(app)` present exactly once, in EVERY app, even one with no AI endpoint** (missing = FAIL); hand-rolled `/health`/`/healthz`/`/ping`; `@ai_history` on it; removed old args (`providers=`); **prefix rule (§4):** app already has a base path → health under the same one; app has none → must use `prefix="/api/v1/{app_name}"` (bare `/health` on an unprefixed app = FAIL) |
 | D | **Every AI endpoint (§5)** | **every route that makes an LLM call MUST have `@ai_history`** — trace each route's call chain (helpers, services, background hand-offs), not just the route body: any path reaching `get_model_config`, a Gemini/Ollama/OpenAI SDK or `httpx` call to an LLM URL means the route is an AI endpoint; a route without the decorator is a FAIL. **Streaming routes (`StreamingResponse`, SSE, generators) cannot use `@ai_history` yet (§5.5):** report each one as a FAIL with the fix "make it non-streaming and return the strict shape" (or an owner-approved exception) — never mark it PASS. Correct form: `@route` → `@ai_history(task_type)` → handler, non-empty `task_type`; the 5 audit fields reach it; `@ai_history` NOT on non-AI endpoints, helpers or `/health`; handler not named `model_config` |
 | E | **Return shape (§6, enforced)** | check **every `return`** in each `@ai_history` handler (incl. early/error returns): only `input`+`output`; `input`={`request`,`steps`}; `output`={`cost`,`steps`}; steps are dicts numbered 1..N with `input`/`output`; counts match; **no extra top-level keys** (`summary`, `status`, …); retries/fallbacks as separate steps; payloads within 15,000 chars; failures handled per §6.6 |
 | F | **Cost (§7)** | every Gemini step has `usage` + numeric `cost.amount`; Ollama `0.0`; `cost.total` = sum; `pricing_as_of`; pricing table covers every model |
-| G | **Database (§8)** | **any direct DB connection = FAIL; remove completely:** driver/ORM imports (`oracledb`, `cx_Oracle`, SQLAlchemy, `psycopg`, `pyodbc`), DSN/engine/pool/session code, `DB_HOST…DB_PASSWORD`/`DB_SERVICE_NAME`/`ORACLE_*` in `.env`, `.env.example`, compose, CI, Helm, settings defaults and README, Instant Client folder, Oracle layers in the Dockerfile, `tnsnames.ora`/wallets, `SELECT 1 FROM DUAL` pings. **Any raw SQL string outside `custom_query`/`custom_execute` = FAIL** (`cursor.execute`, `text(...)`, f-string SQL, executed `.sql` files) → replace with `query("<saved_name>", params)` / `execute(...)` imported from `aicore` (not `aicore.db`); list the SQL needing a new saved query for the admin. Also: `select *`, unbounded scans, `DELETE`/`MERGE`/DDL via `custom_execute`; repeated ad-hoc custom SQL that should be a saved query; missing `DbApiError` handling. After the audit, the project's only DB settings must be `DB_API_URL` + `DB_ACCESS_KEY` (+ `APP_ID`) |
+| G | **Database (§8)** | **any direct DB connection = FAIL; remove completely:** driver/ORM imports (`oracledb`, `cx_Oracle`, SQLAlchemy, `psycopg`, `pyodbc`), DSN/engine/pool/session code, `DB_HOST…DB_PASSWORD`/`DB_SERVICE_NAME`/`ORACLE_*` in `.env`, `.env.example`, compose, CI, Helm, settings defaults and README, Instant Client folder, Oracle layers in the Dockerfile, `tnsnames.ora`/wallets, `SELECT 1 FROM DUAL` pings. **Any raw SQL string outside `custom_query`/`custom_execute` = FAIL** (`cursor.execute`, `text(...)`, f-string SQL, executed `.sql` files) → replace with `query("<saved_name>", params)` / `execute(...)` imported from `aicore` (not `aicore.db`); list the SQL needing a new saved query for the admin. Also: `select *`, unbounded scans, `DELETE`/`MERGE`/DDL via `custom_execute`; repeated ad-hoc custom SQL that should be a saved query; missing `DbApiError` handling. After the audit, the project's only DB settings must be `APP_ID`, `DB_ACCESS_KEY`, `DB_CONFIG_PASSWORD`, `LOCATION_ID`, `APP_ENV` (+ optional `GITHUB_CONFIGURATION_URL`, `DB_CONFIG_PROXY`) |
 | H | **Security (§9)** | secrets/keys/tokens in `input`/`output`/logs; bare `token` key (use `*_tokens`); raw PHI where an id would do |
 | I | **Production flags** | `TRACKING_ENABLED=false` in any non-dev config |
 

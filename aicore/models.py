@@ -7,7 +7,7 @@ Errors:
     ModelLookupError       — no config found for that (app_id, purpose)
     AppNotRegisteredError  — app_id not registered in the AICORE registry
     AmbiguousModelError    — data problem: more than 1 config row exists
-    DbConfigError          — DB_API_URL / DB_ACCESS_KEY not configured
+    DbConfigError          — DB_CONFIG_PASSWORD / DB_ACCESS_KEY not configured
     DbApiError             — the DB Access API call failed
 """
 from __future__ import annotations

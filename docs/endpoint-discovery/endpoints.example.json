@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "seq": 1,
+  "issued_at": "2026-12-07T00:00:00Z",
+  "expires_at": "2027-01-06T00:00:00Z",
+  "kid": "k1",
+  "alg": "AES-256-GCM+Ed25519",
+  "nonce": "<base64, 12 bytes>",
+  "ciphertext": "<base64 of AES-GCM(payload.json), includes auth tag>",
+  "sig": "<base64 Ed25519 signature over canonical JSON of every field above>"
+}

@@ -16,7 +16,13 @@ the dashboard); you pass the query *name* plus its *parameters*:
                           {"n": "done", "i": 42})
 
 Configuration (environment / .env):
-    DB_API_URL      base URL, e.g. http://<api-host>:<port>        (required)
+    DB_CONFIG_PASSWORD  decrypts the central endpoint config; the API URL is
+                    then discovered by location + health check
+                    (see ``aicore.discovery``; also LOCATION_ID)
+    DB_CONFIG_PASSWORD  decrypts the central endpoint config (see discovery.py);
+                    the API URL comes from there. DB_API_URL is ignored.
+                    (required only when DB_CONFIG_PASSWORD is not set;
+                    otherwise a last-resort fallback)
     DB_ACCESS_KEY   the per-application key ``<your-access-key>``           (required)
     DB_API_TIMEOUT  client timeout in seconds                     (default 200)
     DB_API_USE_PROXY  1 = honour HTTP(S)_PROXY env vars (default 0: bypass) (optional)
@@ -43,7 +49,9 @@ import threading
 import time
 from typing import Any, Optional
 
+from . import discovery as _discovery
 from .db import DbConfigError, QueryResult
+from .env import require_env
 
 __all__ = [
     "query", "execute", "custom_query", "custom_execute", "configure", "check_db",
@@ -108,12 +116,26 @@ def configure(base_url: Optional[str] = None, api_key: Optional[str] = None,
         _session = None
 
 
+_warned_db_api_url = False
+
+
+def _base_url() -> str:
+    """configure(base_url=...) in code, else encrypted-config discovery.
+    ``DB_API_URL`` is NOT used: the endpoint always comes from the config."""
+    global _warned_db_api_url
+    if _cfg.get("base_url"):
+        return _cfg["base_url"]
+    if os.getenv("DB_API_URL") and not _warned_db_api_url:
+        _warned_db_api_url = True
+        log.warning("DB_API_URL is set but ignored; the DB Access API endpoint comes "
+                    "from the encrypted config (DB_CONFIG_PASSWORD). Remove it from .env.")
+    return _discovery.resolve_base_url()
+
+
 def _settings() -> dict:
-    base = _cfg.get("base_url") or os.getenv("DB_API_URL")
+    require_env()                     # APP_ID, DB_ACCESS_KEY, DB_CONFIG_PASSWORD, LOCATION_ID, APP_ENV
+    base = _base_url()
     key = _cfg.get("api_key") or os.getenv("DB_ACCESS_KEY")
-    missing = [n for n, v in (("DB_API_URL", base), ("DB_ACCESS_KEY", key)) if not v]
-    if missing:
-        raise DbConfigError("Missing DB API env vars: " + ", ".join(missing))
     return {
         "base_url": base.rstrip("/"),
         "api_key": key,
@@ -133,6 +155,7 @@ def _get_session(api_key: str):
             # The API is an internal service: ignore HTTP(S)_PROXY from the
             # environment unless explicitly enabled (DB_API_USE_PROXY=1).
             _session.trust_env = os.getenv("DB_API_USE_PROXY", "0") == "1"
+            _session.verify = _discovery.ssl_verify()
         return _session
 
 
@@ -181,15 +204,20 @@ def _merge(params: Optional[dict], kwargs: dict) -> dict:
 def _request(method: str, path: str, *, params=None, json=None,
              retry_network: bool) -> Any:
     import requests
-    cfg = _settings()
-    session = _get_session(cfg["api_key"])
-    url = cfg["base_url"] + path
     attempt = 0
     while True:
+        # Re-read settings each attempt: after a network failure, discovery
+        # may move a read to the next healthy endpoint.
+        cfg = _settings()
+        session = _get_session(cfg["api_key"])
+        url = cfg["base_url"] + path
         try:
             resp = session.request(method, url, params=params, json=json,
                                    timeout=cfg["timeout"])
         except requests.RequestException as exc:
+            # Mark the endpoint bad so the NEXT call re-checks. Writes are still
+            # never replayed after a network error (the write may have committed).
+            _discovery.report_failure(cfg["base_url"])
             if retry_network and attempt < cfg["retries"]:
                 log.warning("DB API network error (%s); retry %d", exc, attempt + 1)
                 time.sleep(2 ** attempt)

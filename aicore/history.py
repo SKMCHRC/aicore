@@ -37,7 +37,7 @@ from .serialize import (
 )
 
 __all__ = [
-    "ai_history",
+    "ai_history", "HistoryResult",
     "AiHistoryFormatError", "AIHistoryContextError", "AI_HISTORY_REQUIRED_FIELDS",
 ]
 
@@ -314,8 +314,37 @@ def _is_streaming(result: Any) -> bool:
     )
 
 
+@_dc.dataclass
+class HistoryResult:
+    """Keep an app's EXISTING response shape and still write strict history.
+
+        return HistoryResult(
+            response={"summary": text},              # sent to the client as-is
+            input={"request": {...}, "steps": [...]},   # -> INPUT_JSON
+            output={"cost": {...}, "steps": [...]},     # -> OUTPUT_JSON
+        )
+
+    ``input``/``output`` are validated exactly like the plain
+    ``{"input", "output"}`` return; only ``response`` reaches the client.
+    """
+    response: Any
+    input: Any
+    output: Any
+
+
+def _client_value(result: Any) -> Any:
+    """What the client receives: ``.response`` for a HistoryResult, else as-is."""
+    return result.response if isinstance(result, HistoryResult) else result
+
+
 def _split_contract(result: Any) -> dict:
     """Validate the @ai_history return contract; return {'input','output'}."""
+    if isinstance(result, HistoryResult):
+        d = {"input": result.input, "output": result.output}
+        problems = _shape_problems(d)
+        if problems:
+            raise AiHistoryFormatError(d, problems)
+        return d
     if _is_streaming(result):
         raise AiHistoryFormatError(result, message=_STREAMING_MESSAGE)
     d = result
@@ -510,7 +539,7 @@ def _make_wrapper(fn: Callable, cfg: dict):
                 raise                                    # loud, clear failure
             record.finish(True, output=payload["output"],
                           input_payload=payload["input"])
-            return result
+            return _client_value(result)
         return awrapper
 
     @functools.wraps(fn)
@@ -533,8 +562,22 @@ def _make_wrapper(fn: Callable, cfg: dict):
             raise                                        # loud, clear failure
         record.finish(True, output=payload["output"],
                       input_payload=payload["input"])
-        return result
+        return _client_value(result)
     return swrapper
+
+
+def _make_passthrough(fn: Callable):
+    """TRACKING_ENABLED=false: no DB, no checks; still unwrap HistoryResult."""
+    if _insp.iscoroutinefunction(fn):
+        @functools.wraps(fn)
+        async def apass(*args, **kwargs):
+            return _client_value(await fn(*args, **kwargs))
+        return apass
+
+    @functools.wraps(fn)
+    def spass(*args, **kwargs):
+        return _client_value(fn(*args, **kwargs))
+    return spass
 
 
 def ai_history(
@@ -577,7 +620,10 @@ def ai_history(
     no other keys at the top level or inside input/output; steps numbered
     1..N and matching between input and output (extra keys inside a step are
     fine). The decorator stores them as ``INPUT_JSON`` / ``OUTPUT_JSON`` and
-    returns the dict to the client. A return value that breaks the contract
+    returns the dict to the client. To keep an app's existing response shape,
+    return ``HistoryResult(response=..., input=..., output=...)`` instead:
+    input/output are validated and stored the same way, and only
+    ``response`` is sent to the client. A return value that breaks the contract
     raises ``AiHistoryFormatError`` (HTTP 400 listing every problem).
 
     Optional explicit mappings (dotted paths into handler args) win over
@@ -597,7 +643,7 @@ def ai_history(
         if _insp.isasyncgenfunction(fn) or _insp.isgeneratorfunction(fn):
             raise ValueError(_STREAMING_MESSAGE)     # loud, at import time
         if not _tracking_enabled():
-            return fn
+            return _make_passthrough(fn)
         return _make_wrapper(fn, cfg)
 
     return wrap

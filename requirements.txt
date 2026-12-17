@@ -1,5 +1,6 @@
 # core (the DB Access API client needs only requests)
 requests>=2.28          # DB Access API client (aicore.dbapi)
+cryptography>=44        # decrypts the central DB endpoint config (aicore.discovery)
 
 # optional: only for the internal direct-Oracle module aicore.db (apps do not use it)
 # oracledb>=2.0

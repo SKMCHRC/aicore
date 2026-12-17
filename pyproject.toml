@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aicore"
-version = "4.0.0"
+version = "4.1.0"
 description = "AICORE shared library: model resolution, AI request audit history, shared /health endpoint, and a DB Access API client (query/execute)."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -21,6 +21,7 @@ classifiers = [
 # present in any web app that mounts the health endpoint.)
 dependencies = [
     "requests>=2.28",
+    "cryptography>=44",  # decrypts the central DB endpoint config (aicore.discovery)
 ]
 
 [project.optional-dependencies]

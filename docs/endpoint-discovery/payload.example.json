@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "service": "db-access-api",
+  "endpoints": [
+    { "name": "primary",   "url": "http://<primary-host>:<port>" },
+    { "name": "wloas01",   "url": "http://wloas01:<port>" },
+    { "name": "wlspesh2",  "url": "http://wlspesh2:<port>" }
+  ],
+  "health_path": "/health",
+  "poll_seconds": 300,
+  "failure_refetch_min_seconds": 30,
+  "probe_timeout_seconds": 3,
+  "allowed_hosts": ["wloas01", "wlspesh2", "<primary-host>", "*.<internal-domain>"]
+}

@@ -30,3 +30,12 @@ Thumbs.db
 AGENT.md
 examples/
 _archive/
+configuration*json.enc
+
+# --- plaintext + encrypted config (never commit) ---------------------------
+configuration.json
+db_access_conf.json
+ssl_conf.json
+databases.json
+*.json.enc
+./*.json

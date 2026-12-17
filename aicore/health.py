@@ -64,7 +64,7 @@ import time
 import urllib.error
 import urllib.request
 
-from .env import get_app_id
+from .env import get_app_id, require_env
 
 DEFAULT_TIMEOUT = 5.0   # seconds — a health check must never hang a LB poll
 
@@ -256,6 +256,7 @@ def add_health_endpoint(
     is deliberately NOT wrapped with ``@ai_history``: health probes must work
     without the 5 audit fields and must not pollute history.
     """
+    require_env()                   # every required setting must be present at startup
     app_id = get_app_id(app_id)
     handler = _make_handler(lambda: health_payload(app_id=app_id, timeout=timeout))
     path = _full_path(prefix, path)
@@ -277,6 +278,7 @@ def health_router(
     ``prefix="/api/v1/app"`` → ``GET /api/v1/app/health`` (you can also pass
     ``prefix=`` to ``include_router`` yourself — don't do both)."""
     path = _full_path(prefix, path)
+    require_env()                   # every required setting must be present at startup
     app_id = get_app_id(app_id)
     handler = _make_handler(lambda: health_payload(app_id=app_id, timeout=timeout))
     try:

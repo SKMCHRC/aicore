@@ -60,10 +60,51 @@ changing anything — see §14 of the skill.
 `.env` in your project root (never commit it):
 
 ```env
-DB_API_URL=http://<api-host>:<port>     # DB Access API
-DB_ACCESS_KEY=<your-access-key>                 # per-application key (secret)
-APP_ID=999                              # YOUR registry app id (required)
+# --- REQUIRED: missing any → RequiredEnvMissingError (at startup and on every DB call)
+APP_ID=999                              # YOUR registry app id (integer)
+DB_ACCESS_KEY=<your-access-key>         # per-application key (secret)
+DB_CONFIG_PASSWORD=<config-password>    # decrypts the central endpoint config (secret)
+LOCATION_ID=1                           # your app's location: 1 (001), 6 (006), 114 ...
+APP_ENV=live                            # dev | qa | live: only endpoints of this environment are used
+
+# --- OPTIONAL
+# GITHUB_CONFIGURATION_URL=<other config URL or local path>
+#     default https://raw.githubusercontent.com/pydashninja/configuration/main/db_access_conf.json
+# DB_CONFIG_PROXY=http://<proxy>:<port> # proxy for the GitHub download only;
+#     not set → the machine's proxy (HTTP(S)_PROXY, or Windows system proxy settings)
 ```
+
+**DB Access API endpoint discovery.** aicore downloads the encrypted
+`db_access_conf.json` from the configuration repo, decrypts it with
+`DB_CONFIG_PASSWORD`, and uses the first healthy endpoint of your `APP_ENV` (dev/qa/live; never another environment): your location's
+endpoints by priority first, then every other location. A dead endpoint is
+skipped automatically; reads fail over, writes are never replayed. The last
+good (still encrypted) copy is kept in `~/.aicore/` in case GitHub is down.
+
+GitHub is read once at start-up, then again when the DB Access API cannot
+be reached (at most once per 30 s), and as a safety net every 1 hour + random
+1–15 minutes: if the file changed, the new settings are used, but only after
+they downloaded and decrypted successfully; on any failure the current
+settings stay. So to move apps, change the file and they follow as soon as
+their current endpoint fails, or within ~75 min if nothing fails (e.g. a new
+top-priority server).
+GitHub's raw URL can lag up to 5 min behind a push; `DB_CONFIG_GITHUB_TOKEN`
+(read-only token) checks via the GitHub API instead (≈1 min). The download uses the
+machine's proxy settings; set `DB_CONFIG_PROXY=http://<proxy>:<port>` to use a different one.
+Check it with `python -m aicore --discovery`.
+
+Optional: `DB_API_CA_BUNDLE=<path to internal CA .crt>` if the API's HTTPS
+certificate is not trusted by default; `GITHUB_CONFIGURATION_URL` to read the config from
+somewhere else.
+
+**Start-up.** `APP_ID`, `DB_ACCESS_KEY`, `DB_CONFIG_PASSWORD`, `LOCATION_ID` and `APP_ENV` are
+required: `add_health_endpoint` refuses to start without them, and every DB call raises
+`RequiredEnvMissingError` naming the missing ones. `DB_API_URL` is never used (remove it).
+If GitHub can't be reached at start-up, the last good local copy is used until a new
+config downloads. With no local copy (first start on a machine), the download is tried
+3 times, 1 minute apart (`DB_CONFIG_STARTUP_ATTEMPTS`, `DB_CONFIG_STARTUP_RETRY_SECONDS`);
+if all fail, DB calls raise `DiscoveryError` until a background retry (every minute)
+succeeds. Call `aicore.discovery.load_config()` at start-up to do this before serving.
 
 That is all. No Oracle credentials, no Instant Client — apps never connect to a database directly.
 
@@ -130,7 +171,7 @@ curl -i -X POST http://localhost:8000/ask -H "content-type: application/json" \
   -d '{"question":"hi"}'
 ```
 
-Expected: `/health` 200, request 2 → **400**, request 3 → **200**. If `DB_API_URL` /
+Expected: `/health` 200, request 2 → **400**, request 3 → **200**. If `DB_CONFIG_PASSWORD` /
 `DB_ACCESS_KEY` are not set the app still answers, but the history write fails and is
 only logged (`ai_history: start_request failed`) — set them to see rows in
 the audit-history table.

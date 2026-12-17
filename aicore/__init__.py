@@ -25,7 +25,8 @@ Full usage guide (for humans AND AI agents): see ``aicore/SKILL.md``.
 """
 from __future__ import annotations
 
-from .env import AppIdMissingError, get_app_id, load_env
+from .env import (AppIdMissingError, RequiredEnvMissingError, get_app_id,
+                  load_env, require_env)
 load_env()   # pick up .env credentials at import time (idempotent)
 
 from .db import DbConfigError, QueryResult
@@ -39,7 +40,7 @@ from .models import (
 )
 from .history import (
     AI_HISTORY_REQUIRED_FIELDS, AIHistoryContextError, AiHistoryFormatError,
-    ai_history,
+    HistoryResult, ai_history,
 )
 from .serialize import dumps_truncated, mask_secrets, request_meta, to_jsonable
 from .health import (
@@ -47,14 +48,14 @@ from .health import (
     health_payload, health_router,
 )
 
-__version__ = "4.0.0"
+__version__ = "4.1.0"
 
 __all__ = [
     # resolver
     "get_model_config", "get_model_conf",
     "ModelLookupError", "AppNotRegisteredError", "AmbiguousModelError",
     # tracking
-    "ai_history",
+    "ai_history", "HistoryResult",
     "AiHistoryFormatError", "AIHistoryContextError", "AI_HISTORY_REQUIRED_FIELDS",
     # db layer
     # (query/execute = DB Access API by saved-query NAME; direct SQL lives in aicore.db)
@@ -66,6 +67,6 @@ __all__ = [
     "add_health_endpoint", "health_router", "health_payload", "check_reachability",
     "URLS_QUERY", "app_provider_urls",
     # env
-    "load_env", "get_app_id", "AppIdMissingError",
+    "load_env", "get_app_id", "AppIdMissingError", "require_env", "RequiredEnvMissingError",
     "__version__",
 ]

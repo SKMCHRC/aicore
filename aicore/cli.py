@@ -3,6 +3,7 @@
 Usage:
     python -m aicore <purpose>              (app id from APP_ID in .env)
     python -m aicore <app_id> <purpose>     (explicit app id)
+    python -m aicore --discovery            (check DB Access API endpoint discovery)
 
 Examples:
     python -m aicore GENERATE_MDT
@@ -23,6 +24,9 @@ from .env import AppIdMissingError
 
 def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv[1:]) if argv is None else list(argv)
+    if argv == ["--discovery"]:
+        from .discovery import _main as _discovery_main
+        return _discovery_main()
     if len(argv) not in (1, 2):
         print(__doc__)
         return 1
